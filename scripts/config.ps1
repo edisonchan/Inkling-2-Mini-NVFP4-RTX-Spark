@@ -44,6 +44,19 @@ function Die([string]$Message) {
     exit 1
 }
 
+# A configured folder can be on a drive that is not present on this machine (a .env copied from another box, a
+# removable drive that was unplugged, a UNC share that is offline). Fail early with the fix, not with a later
+# "file missing" that looks like a broken download. Callers pass the variable name so the error names the line to
+# edit; paths default to folders beside the project, and .env can point them anywhere else the user chooses.
+function Assert-StoragePath([string]$Name, [string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { Die "$Name is empty: set $Name in .env in $PROJECT_DIR" }
+    $pathRoot = [System.IO.Path]::GetPathRoot($Path)
+    if (-not $pathRoot) { Die "$Name=$Path is not an absolute path: set $Name in .env in $PROJECT_DIR to an absolute folder (for example D:\llm\models\Inkling-2-Mini)" }
+    if (-not (Test-Path -LiteralPath $pathRoot -PathType Container)) {
+        Die "$Name=$Path needs drive or share $pathRoot, which is not available. Edit .env in $PROJECT_DIR and set $Name to a folder on a drive that exists (or attach the drive / restore the share)."
+    }
+}
+
 # One native command (git, zig, tar, curl), its output streamed, its exit code returned for the caller to judge.
 # PowerShell 5.1 turns a native command's stderr into an error record, and with $ErrorActionPreference = 'Stop' (which
 # these scripts set so a failed cmdlet stops the work) that record is terminating: `git checkout`'s "Note: switching to",
@@ -320,10 +333,11 @@ if (Test-Path -LiteralPath $envFile) {
 # The checkpoint
 # ---------------------------------------------------------------------------------------------------------------------
 
-# The checkpoint, read in place (the Linux recipe mounted it read-only at /models/ink). Default: upstream
+# The checkpoint, read in place (the Linux recipe mounted it read-only at /models/ink). Default: a models\ folder
+# beside this project directory (D:\llm\models on a standard install), never inside the user profile. Upstream
 # thinkingmachines/Inkling-2-Mini at a pinned revision, fetched into MODEL_DIR by scripts/fetch.ps1 when missing.
 # SHARD_SHA256 is the target shard's (the hub's LFS SHA-256); the MTP module shares it byte-identically.
-$MODEL_DIR = Setting 'MODEL_DIR' (Join-Path $HOME 'models\hf\Inkling-2-Mini')
+$MODEL_DIR = Setting 'MODEL_DIR' (Join-Path (Split-Path -Parent $PROJECT_DIR) 'models\Inkling-2-Mini')
 $MODEL_LABEL = Setting 'MODEL_LABEL' 'Inkling-2-Mini'
 $SHARD_SHA256 = Setting 'SHARD_SHA256' '65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1'
 # scripts/prepare.ps1 runs scripts/fetch.ps1 when the folder is incomplete
@@ -398,7 +412,7 @@ $DRAFTS = Setting 'DRAFTS' '1'
 # DRAFTER=dspark: the checkpoint's own DSpark head (mtp.safetensors), as before.
 $DRAFTER = Setting 'DRAFTER' 'dflash2'
 if ($DRAFTER -notmatch '^(dflash2|dspark)$') { Die "DRAFTER is dflash2 or dspark, not $DRAFTER" }
-$DRAFTER_DIR = Setting 'DRAFTER_DIR' (Join-Path $HOME 'models\hf\Inkling-2-Mini-DFlash2')
+$DRAFTER_DIR = Setting 'DRAFTER_DIR' (Join-Path (Split-Path -Parent $PROJECT_DIR) 'models\Inkling-2-Mini-DFlash2')
 $DRAFTER_REPO = Setting 'DRAFTER_REPO' 'incoai/Inkling-2-Mini-DFlash2'
 $DRAFTER_REV = Setting 'DRAFTER_REV' '4f9088ea66c21f2b99ed657d1941c306b03e84d2'
 $DRAFTER_NAME = 'model.safetensors'
@@ -459,9 +473,11 @@ if (-not (Test-Path Env:TF_INKLING2_ATTN_FP8_TC)) { $env:TF_INKLING2_ATTN_FP8_TC
 $MEM_NEED_GIB = Setting 'MEM_NEED_GIB' ''
 $MEM_FLOOR_GIB = [int](Setting 'MEM_FLOOR_GIB' $env:TENSORFOLD_MEMORY_RESERVE_GIB)
 
-$KERNEL_CACHE = Setting 'KERNEL_CACHE' (Join-Path $env:LOCALAPPDATA 'tensorfold-inkling2\cache')
-$STATE_DIR = Setting 'STATE_DIR' (Join-Path $env:LOCALAPPDATA 'inkling2-mini-tf')
-$LOG_DIR = Setting 'LOG_DIR' (Join-Path $env:LOCALAPPDATA 'tensorfold-inkling2\logs')
+# Runtime state, archived logs and the JIT/cubin cache all live in work\ inside this project -- the whole install
+# is portable and no part of it writes into the user profile.
+$KERNEL_CACHE = Setting 'KERNEL_CACHE' (Join-Path $PROJECT_DIR 'work\cache')
+$STATE_DIR = Setting 'STATE_DIR' (Join-Path $PROJECT_DIR 'work\state')
+$LOG_DIR = Setting 'LOG_DIR' (Join-Path $PROJECT_DIR 'work\logs')
 $IMAGE_FREE_GB = [int](Setting 'IMAGE_FREE_GB' '40')
 $PREPARED_MARKER = Join-Path $STATE_DIR 'prepared'
 $VERIFIED_MARKER = Join-Path $STATE_DIR 'verified'

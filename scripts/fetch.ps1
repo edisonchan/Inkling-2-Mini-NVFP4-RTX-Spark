@@ -57,6 +57,9 @@ if ($drafter) {
         'model-00001-of-00001.safetensors')
 }
 if (-not $REV) { [Console]::Error.WriteLine('[fetch] ERROR: empty revision for $REPO'); exit 1 }
+# A .env copied from another machine can name a drive that is not here. Say so by name before curl starts writing.
+$dirName = if ($drafter) { 'DRAFTER_DIR' } else { 'MODEL_DIR' }
+Assert-StoragePath $dirName $DIR
 $rev12 = $REV.Substring(0, [Math]::Min(12, $REV.Length))
 
 $AUTH = @()

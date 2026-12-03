@@ -28,11 +28,14 @@ repository; every upstream is credited below and in [CREDITS.md](CREDITS.md).
 An NVIDIA RTX Spark machine on Windows 11 ARM64 -- verified on an **ASUS ProArt
 GR1X** -- PowerShell 5.1 or 7 (stock is enough).
 
-**Prebuilt (recommended).** Grab the zip from the [latest
+**Prebuilt (recommended).** Grab `Inkling-2-Mini-NVFP4-RTX-Spark-2026.12.03.zip`
+from the [latest
 release](https://github.com/edisonchan/Inkling-2-Mini-NVFP4-RTX-Spark/releases)
-and unzip it anywhere **outside** Program Files (the engine writes `logs\` and
-`.state\` next to itself). The engine exe, its CUDA kernels and the JPEG/WebP
-decoders are in the box -- nothing to compile. Then:
+and unzip it anywhere **outside** Program Files. The zip holds one folder named
+`Inkling-2-Mini-NVFP4-RTX-Spark`; everything the app writes (state, logs, caches)
+stays in `work\` inside that folder. Nothing is written to your user profile.
+The engine exe, its CUDA kernels and the JPEG/WebP decoders are in the box --
+nothing to compile. Then:
 
 ```
 menu.bat          # double-click. or run menu.ps1 / menu.bat <args> from a console
@@ -63,10 +66,15 @@ curl.exe http://127.0.0.1:8888/health
 curl.exe -s http://127.0.0.1:8888/v1/chat/completions -H "Content-Type: application/json" -d '{\"model\":\"Inkling-2-Mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say OK\"}],\"max_tokens\":8}'
 ```
 
-Per-machine paths go in `.env` (`MODEL_DIR`, `DRAFTER_DIR`; `ZIG` only matters for
-the source build); everything else has defaults. The `.env.example` in the release
-zip is the template. PNG input needs no decoder; JPEG/WebP do (bundled in the
-release, built by menu **10/11** from source).
+Layout: the project folder is self-contained except for the weights, which default
+to a sibling `models\` directory (`D:\llm\models\Inkling-2-Mini` when the project
+lives in `D:\llm\Inkling-2-Mini-NVFP4-RTX-Spark`). `.env.example` in the zip is the
+template; copy it to `.env` and set `MODEL_DIR`, `DRAFTER_DIR`, and `ZIG` (source
+builds only). Leave the two model paths unset to accept the sibling-directory
+default. Pick any drive or folder you like -- if a configured drive is missing,
+the scripts name the setting to change instead of failing as a missing download.
+PNG input needs no decoder; JPEG/WebP do (bundled in the release, built by menu
+**10/11** from source).
 
 ## Operations
 

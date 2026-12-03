@@ -161,6 +161,13 @@ if ($DRY -eq 0 -and $MODE -eq 'start' -and (Test-Running)) {
 }
 
 Step 1 "Files: server and checkpoint"
+# Check the storage roots before the file tests below: a D: that no longer exists is a config problem, not a
+# missing checkpoint. The error names the .env line to change and accepts any drive or folder the user picks.
+Assert-StoragePath 'MODEL_DIR' $MODEL_DIR
+Assert-StoragePath 'DRAFTER_DIR' $DRAFTER_DIR
+Assert-StoragePath 'STATE_DIR' $STATE_DIR
+Assert-StoragePath 'LOG_DIR' $LOG_DIR
+Assert-StoragePath 'KERNEL_CACHE' $KERNEL_CACHE
 # Nothing here builds, patches or rewrites the tree. prepare.ps1 used to run from this step whenever the patch digest
 # moved, and it resets the working tree with git checkout -- which silently erased whatever was being worked on. A
 # start now assumes .\menu.ps1 has already built and fetched, and just says what is missing.

@@ -27,8 +27,10 @@ RTX Spark 机器 + Windows 11 ARM64——实测机型为**华硕 ProArt GR1X**�
 5.1 或 7（系统自带即可）。
 
 **预构建（推荐）。** 从[最新 release](https://github.com/edisonchan/Inkling-2-Mini-NVFP4-RTX-Spark/releases)
-下载 zip，解压到**Program Files 以外**的任意位置（引擎会在自己旁边写 `logs\` 和
-`.state\`）。引擎 exe、CUDA 内核与 JPEG/WebP 解码器都在包里，无需编译。然后：
+下载 `Inkling-2-Mini-NVFP4-RTX-Spark-2026.12.03.zip`，解压到 **Program Files 以外**
+的任意位置。zip 内只有一个同名顶层目录 `Inkling-2-Mini-NVFP4-RTX-Spark`；程序写入的
+状态、日志和缓存全部放在该目录的 `work\` 下，不往用户文件夹写任何东西。引擎 exe、
+CUDA 内核与 JPEG/WebP 解码器都在包里，无需编译。然后：
 
 ```
 menu.bat          # 双击启动；也可在终端里跑 menu.ps1 / menu.bat <参数>
@@ -57,9 +59,12 @@ curl.exe http://127.0.0.1:8888/health
 curl.exe -s http://127.0.0.1:8888/v1/chat/completions -H "Content-Type: application/json" -d '{\"model\":\"Inkling-2-Mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say OK\"}],\"max_tokens\":8}'
 ```
 
-机器相关路径写在 `.env`（`MODEL_DIR`、`DRAFTER_DIR`；`ZIG` 只在源码构建时用得到），
-其余都有默认值，release 包里的 `.env.example` 就是模板。PNG 输入无需任何解码依赖；
-JPEG/WebP 需要（release 包已内置，源码构建走菜单 **10/11**）。
+目录结构：项目目录除权重外自包含；权重默认放在同级的 `models\` 下（项目在
+`D:\llm\Inkling-2-Mini-NVFP4-RTX-Spark` 时即 `D:\llm\models\Inkling-2-Mini`）。release
+包里的 `.env.example` 是模板，复制成 `.env` 后可设置 `MODEL_DIR`、`DRAFTER_DIR` 与
+`ZIG`（仅源码构建需要）；两个模型路径留空即采用同级目录默认值。可自行选择任意分区
+和文件夹；若配置的盘符不存在，脚本会点名要改的设置项，而不是报成下载失败。PNG
+输入无需任何解码依赖；JPEG/WebP 需要（release 包已内置，源码构建走菜单 **10/11**）。
 
 ## 操作
 
