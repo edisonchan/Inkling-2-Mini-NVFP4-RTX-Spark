@@ -1,3 +1,7 @@
+# the build tree this recipe creates inside the project: the patched checkout, the installed prefix, the scratch
+tensorfold/
+dist/
+.build/
 # per-machine files, never part of the repository
 work/
 scripts/local.sh
@@ -18,3 +22,5 @@ __pycache__/
 *.md
 !README.md
 !CREDITS.md
+!README.zh-CN.md
+dist-new/

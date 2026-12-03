@@ -16,23 +16,13 @@ if [[ -f .env ]]; then
 fi
 unset _line _key _value
 
-# The checkpoint, mounted read-only at /models/ink. Default: upstream thinkingmachines/Inkling-2-Mini at a pinned
-# revision, fetched into MODEL_DIR by scripts/fetch.sh when it is missing. RERISKED=1 (alias DERISKED=1): the local
-# Inkling-2-Mini-Derisked folder (Blackfrost's derivative, never downloaded). SHARD_SHA256 is the target shard's
-# (the hub's LFS SHA-256 upstream, the derivative README's otherwise); both share the byte-identical MTP module.
-RERISKED="${RERISKED:-${DERISKED:-0}}"
-[[ "$RERISKED" =~ ^[01]$ ]] || { echo "RERISKED is 0 or 1, not $RERISKED" >&2; exit 1; }
-if [[ "$RERISKED" == 1 ]]; then
-  MODEL_DIR="${MODEL_DIR:-$HOME/models/hf/Inkling-2-Mini-Derisked}"
-  MODEL_LABEL="${MODEL_LABEL:-Inkling-2-Mini-Derisked}"
-  SHARD_SHA256="${SHARD_SHA256:-b1156b5d53ddabf927a8e3f209eebc5da610d2b90ed8c14a6a945b78080bef21}"
-  MODEL_FETCH=0
-else
-  MODEL_DIR="${MODEL_DIR:-$HOME/models/hf/Inkling-2-Mini}"
-  MODEL_LABEL="${MODEL_LABEL:-Inkling-2-Mini}"
-  SHARD_SHA256="${SHARD_SHA256:-65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1}"
-  MODEL_FETCH="${MODEL_FETCH:-1}"   # scripts/prepare.sh runs scripts/fetch.sh when the folder is incomplete
-fi
+# The checkpoint, mounted read-only at /models/ink. Upstream thinkingmachines/Inkling-2-Mini at a pinned
+# revision, fetched into MODEL_DIR by scripts/fetch.sh when it is missing. SHARD_SHA256 is the target shard's
+# (the hub's LFS SHA-256); the MTP module shares it byte-identically.
+MODEL_DIR="${MODEL_DIR:-$HOME/models/hf/Inkling-2-Mini}"
+MODEL_LABEL="${MODEL_LABEL:-Inkling-2-Mini}"
+SHARD_SHA256="${SHARD_SHA256:-65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1}"
+MODEL_FETCH="${MODEL_FETCH:-1}"   # scripts/prepare.sh runs scripts/fetch.sh when the folder is incomplete
 SHARD_NAME="model-00001-of-00001.safetensors"
 MTP_NAME="mtp.safetensors"
 MTP_SHA256="${MTP_SHA256:-7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2}"
@@ -71,7 +61,7 @@ SERVED_NAME="${SERVED_NAME:-$MODEL_LABEL}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8888}"
 CONTEXT="${CONTEXT:-262144}"
-# 8 full windows at fp8 KV for both checkpoints. (The Derisked kit's vLLM command leaves its KV cache at "auto", bf16:
+# 8 full windows at fp8 KV. (The upstream kit's vLLM command leaves its KV cache at "auto", bf16:
 # KV_DTYPE=bf16 PARALLEL=4 serves that; fp8 is this deployment's choice.)
 PARALLEL="${PARALLEL:-8}"
 MAX_TOKENS="${MAX_TOKENS:-32768}"
@@ -130,9 +120,8 @@ export TF_INKLING2_PREFILL_TC="${TF_INKLING2_PREFILL_TC:-1}"
 # agreement with exact bf16 96.18%, qeval easy 240/240 & hard 239/240 parity, 200k needle 3/3 pass.
 # TF_INKLING2_ATTN_FP8_TC=0 serves exact BF16-activation prompt attention projections.
 export TF_INKLING2_ATTN_FP8_TC="${TF_INKLING2_ATTN_FP8_TC:-1}"
-# The kit's vLLM serves reasoning in a `reasoning` field (its inkling reasoning parser); TensorFold names it
-# reasoning_content. For Derisked both are sent (TF_REASONING_FIELD: reasoning_content, reasoning or both).
-if [[ "$RERISKED" == 1 ]]; then export TF_REASONING_FIELD="${TF_REASONING_FIELD:-both}"; fi
+# The upstream kit's vLLM serves reasoning in a `reasoning` field (its inkling reasoning parser); TensorFold names it
+# reasoning_content. TF_REASONING_FIELD (reasoning_content, reasoning or both) overrides the engine's default.
 
 # One stream's cache at a CONTEXT-token window. Per token: the 8 full visits' K and V (bf16: 8 x 1024 x 2 x 2 = 32,768 bytes;
 # fp8: 8 x 2 x (1024 + 8 scales x 4) = 16,896 bytes); the 40 sliding visits keep fixed 1,536-row rings and 48 visits keep conv

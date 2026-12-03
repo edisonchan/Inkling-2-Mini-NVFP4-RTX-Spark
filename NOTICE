@@ -1,4 +1,4 @@
-Inkling-2-Mini-Derisked on one DGX Spark with TensorFold
+Inkling-2-Mini on one RTX Spark with TensorFold
 Copyright 2026 MiaAI-Lab
 
 This project's own code, scripts and documentation are licensed under the Apache License, Version 2.0 (see LICENSE).
@@ -53,10 +53,9 @@ xgrammar and dlpack (inside libtfgrammar.so)
   /opt/tensorfold/share/doc/tensorfold/LICENSES-grammar. Nothing of it is modified or compiled here.
 
 Model files (a local folder; not included in this repository or its image)
-  The checkpoint this recipe serves, Inkling-2-Mini-Derisked, is Blackfrost's behaviorally modified derivative of
-  thinkingmachines/Inkling-2-Mini by Thinking Machines (Apache License 2.0, with the Model Acceptable Use Policy at
-  https://thinkingmachines.ai/model-acceptable-use-policy/). The derivative is released subject to the upstream terms and
-  notices. Its MTP module (mtp.safetensors) is byte-identical to upstream's. The folder is mounted read-only into the
+  The checkpoint this recipe serves, thinkingmachines/Inkling-2-Mini, is by Thinking Machines
+  (Apache License 2.0, with the Model Acceptable Use Policy at
+  https://thinkingmachines.ai/model-acceptable-use-policy/). The folder is mounted read-only into the
   container; nothing of it is copied, modified or redistributed by this project.
 
 Third-party software in the image

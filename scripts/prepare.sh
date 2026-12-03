@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Prepare this Spark to serve Inkling-2-Mini (default) or, with RERISKED=1, Inkling-2-Mini-Derisked with TensorFold's Zig engine (tensorfold-native, one GPU):
+# Prepare this RTX Spark to serve Inkling-2-Mini with TensorFold's Zig engine (tensorfold-native, one GPU):
 #   1. preflight: docker, the GPU, memory, disk
 #   2. the image: tensorfold-native built from TensorFold (TF_REPO at TF_REF, PR #4441's Inkling 2 Mini CUDA engine) plus
 #      patches/*.patch with Zig, on NVIDIA's PyTorch container (kernels are embedded in the binary), with libtfgrammar.so
 #      built from the same patched tree over xgrammar v0.2.8 (commit pinned), and the JPEG and WebP decoders for
 #      image inputs (libjpeg-turbo 3.1.4.1, libwebp 1.6.0).
 #   3. the checkpoint in MODEL_DIR: upstream thinkingmachines/Inkling-2-Mini (pinned revision) is fetched by
-#      scripts/fetch.sh when incomplete; RERISKED=1's local Derisked folder is never downloaded. Its config must be
+#      scripts/fetch.sh when incomplete. Its config must be
 #      inkling2_loop, and the target shard and mtp.safetensors must match their pinned SHA-256. The hashes are taken
 #      once and kept in STATE_DIR by size and mtime, so later runs skip them.
 # ./start.sh runs this by itself when needed. Safe to re-run: every step skips work that is already done.

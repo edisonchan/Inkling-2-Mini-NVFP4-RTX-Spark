@@ -1,0 +1,226 @@
+From c652c55cd42968e77209680d5930dc3d46262356 Mon Sep 17 00:00:00 2001
+From: Mia <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 23:09:45 +0800
+Subject: [PATCH 50/50] Windows 11 ARM64: the native server builds and serves on
+ Win32
+
+Four Linux-only spots that aarch64-windows-gnu refuses to compile. Each is
+one call, and each has a Win32 counterpart already in zig/src/platform
+(win_c.zig, win_clock.zig, win_posix.zig), so no new file needs a platform
+ifdef of its own:
+
+- clock: std.c.clock_gettime takes a *clockid_t, and that is void on
+  Windows, so mini_backend/mini_dflash/mini_dspark could not compile their
+  trace timings. mini_clock.zig calls the platform's clock_gettime instead:
+  CLOCK_MONOTONIC on Linux and macOS, QueryPerformanceCounter on Windows.
+  The timings are diagnostics (TF_INKLING2_VERIFY_TRACE,
+  TF_INKLING2_DRAFT_TRACE), not part of a round, so nothing else moves.
+- tf-muse: its rank transport is the POSIX TP session (int fds, /dev/shm,
+  RDMA verbs), which Windows does not offer. The tool is built where that
+  session is; the Windows build installs the server, the CUDA suites and the
+  family tools, and leaves this one out. The server does not need it.
+- libwebp: the decoder's Windows module is webpdecoder.dll, as libjpeg-
+  turbo's is turbojpeg.dll, not libwebpdecoder.so.3.
+- DXGI: a COM vtable slot is 1-aligned when read through
+  []const *const anyopaque, and a function pointer needs 4, so the four
+  calls (Release, EnumAdapters1, Release, GetDesc1) say @alignCast.
+---
+ zig/build/cuda.zig                         |  6 +++++-
+ zig/src/families/inkling2/mini_backend.zig |  5 ++---
+ zig/src/families/inkling2/mini_clock.zig   | 17 +++++++++++++++++
+ zig/src/families/inkling2/mini_dflash.zig  | 18 +++++++-----------
+ zig/src/families/inkling2/mini_dspark.zig  |  8 +++-----
+ zig/src/platform/optional_libraries.zig    |  2 +-
+ zig/src/server/device/read.zig             |  8 ++++----
+ 7 files changed, 39 insertions(+), 25 deletions(-)
+ create mode 100644 zig/src/families/inkling2/mini_clock.zig
+
+diff --git a/zig/build/cuda.zig b/zig/build/cuda.zig
+index 99e6e3c..93d155b 100644
+--- a/zig/build/cuda.zig
++++ b/zig/build/cuda.zig
+@@ -132,7 +132,11 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
+     runner.addImport("prompt_pages", b.createModule(.{ .root_source_file = b.path("zig/src/native/cuda_prompt_pages.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "engine_api", .module = mods.api }, .{ .name = "core", .module = mods.core } } })); // TF_KV_SHARE's store, for the pages checks
+     const runner_exe = b.addExecutable(.{ .name = "tf-cuda-test", .root_module = runner });
+     b.installArtifact(runner_exe);
+-    @import("muse.zig").tool(b, @import("muse.zig").module(b, target, optimize, cuda, mods.core, mods.lanes), strip); // tf-muse: rank 1 and checks
++    // tf-muse: rank 1 and checks. Its rank transport is the POSIX TP session (int fds, /dev/shm, RDMA verbs), which
++    // Windows does not offer, so the tool is built where that session is: the Windows build installs the server, the
++    // CUDA suites and the family tools above, and leaves this one out (the README's Windows 11 ARM64 section).
++    if (target.result.os.tag != .windows)
++        @import("muse.zig").tool(b, @import("muse.zig").module(b, target, optimize, cuda, mods.core, mods.lanes), strip);
+     // tf-tp-watch-check: the ranks' lines with no GPU or NCCL; a failing or dying rank stops every rank
+     b.installArtifact(b.addExecutable(.{ .name = "tf-tp-watch-check", .root_module = b.createModule(.{ .root_source_file = b.path("zig/tests/cuda/tp_watch_check.zig"), .target = target, .optimize = optimize, .link_libc = true, .strip = strip, .imports = &.{.{ .name = "cuda", .module = cuda }} }) }));
+     @import("living_dense.zig").target(b, target, optimize, cuda, mods.qwen35);
+diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkling2/mini_backend.zig
+index ac5adbe..592e1f5 100644
+--- a/zig/src/families/inkling2/mini_backend.zig
++++ b/zig/src/families/inkling2/mini_backend.zig
+@@ -10,6 +10,7 @@ const snap = @import("mini_snap.zig");
+ const mini_vision = @import("mini_vision.zig");
+ const dflash = @import("mini_dflash.zig");
+ const bv = @import("mini_bv.zig");
++const mini_clock = @import("mini_clock.zig");
+ 
+ const be = lanes.backend;
+ const Stream = lanes.Stream;
+@@ -329,9 +330,7 @@ pub const Mini = struct {
+     }
+ 
+     fn clockNs() u64 {
+-        var t: std.c.timespec = undefined;
+-        _ = std.c.clock_gettime(.MONOTONIC, &t);
+-        return @as(u64, @intCast(t.sec)) * 1_000_000_000 + @as(u64, @intCast(t.nsec));
++        return mini_clock.ns();
+     }
+ 
+     fn copyDrafts() bool {
+diff --git a/zig/src/families/inkling2/mini_clock.zig b/zig/src/families/inkling2/mini_clock.zig
+new file mode 100644
+index 0000000..0de279a
+--- /dev/null
++++ b/zig/src/families/inkling2/mini_clock.zig
+@@ -0,0 +1,17 @@
++//! Inkling 2 Mini's monotonic clock on every OS: `sys.c` is std.c on Linux and macOS, and win_c.zig's Win32-backed
++//! surface on Windows (win_clock.zig: QueryPerformanceCounter), so the same call reaches a monotonic clock everywhere.
++//! The trace timings below are diagnostics (`TF_INKLING2_VERIFY_TRACE`, `TF_INKLING2_DRAFT_TRACE`), not part of a round.
++const std = @import("std");
++const sys = @import("sys");
++
++/// Nanoseconds on the monotonic clock. Monotonic, so a later reading never precedes an earlier one.
++pub fn ns() u64 {
++    var t: sys.c.timespec = undefined;
++    _ = sys.c.clock_gettime(sys.c.CLOCK.MONOTONIC, &t);
++    return @as(u64, @intCast(t.sec)) * std.time.ns_per_s + @as(u64, @intCast(t.nsec));
++}
++
++/// Milliseconds from a `ns()` reading to now, for the traces' per-round timings.
++pub fn msSince(from: u64) f64 {
++    return @as(f64, @floatFromInt(ns() - from)) / std.time.ns_per_ms;
++}
+diff --git a/zig/src/families/inkling2/mini_dflash.zig b/zig/src/families/inkling2/mini_dflash.zig
+index c27eded..ff0923a 100644
+--- a/zig/src/families/inkling2/mini_dflash.zig
++++ b/zig/src/families/inkling2/mini_dflash.zig
+@@ -13,6 +13,7 @@ const mm = @import("mini_model.zig");
+ const ops = @import("ops.zig");
+ const hotvocab = @import("mini_hotvocab.zig");
+ const bv = @import("mini_bv.zig");
++const mini_clock = @import("mini_clock.zig");
+ 
+ const dr = lanes.drafter;
+ const Stream = lanes.Stream;
+@@ -913,12 +914,12 @@ pub const Drafter = struct {
+     fn absorbFn(ptr: *anyopaque, items: []const dr.Absorb) anyerror!void {
+         const x = self(ptr);
+         const trace = std.c.getenv("TF_INKLING2_DRAFT_TRACE") != null;
+-        var t0: std.c.timespec = undefined;
++        var t0: u64 = 0;
+         var traced_rows: usize = 0;
+         var any_prompt = false;
+         if (trace) {
+             try x.s.synchronize();
+-            _ = std.c.clock_gettime(.MONOTONIC, &t0);
++            t0 = mini_clock.ns();
+         }
+         // D2.1: batch multi-stream decode absorbs into one fc + 5 kv pass + scatter.
+         if (batchIngestOn() and items.len > 1) blk: {
+@@ -1005,11 +1006,9 @@ pub const Drafter = struct {
+         if (trace and traced_rows > 0) try traceAbsorb(x, items.len, traced_rows, any_prompt, t0);
+     }
+ 
+-    fn traceAbsorb(x: *Drafter, n_items: usize, rows: usize, is_prompt: bool, t0: std.c.timespec) !void {
++    fn traceAbsorb(x: *Drafter, n_items: usize, rows: usize, is_prompt: bool, t0: u64) !void {
+         try x.s.synchronize();
+-        var t1: std.c.timespec = undefined;
+-        _ = std.c.clock_gettime(.MONOTONIC, &t1);
+-        const dt = @as(f64, @floatFromInt(t1.sec - t0.sec)) * 1e3 + @as(f64, @floatFromInt(t1.nsec - t0.nsec)) / 1e6;
++        const dt = mini_clock.msSince(t0);
+         if (is_prompt) return;
+         const T = struct {
+             var ms: [max_batch + 1]f64 = @splat(0);
+@@ -1124,13 +1123,10 @@ pub const Drafter = struct {
+                 var calls: u64 = 0;
+             };
+             try x.s.synchronize();
+-            var t0: std.c.timespec = undefined;
+-            _ = std.c.clock_gettime(.MONOTONIC, &t0);
++            const t0 = mini_clock.ns();
+             try x.holdInner(items);
+             try x.s.synchronize();
+-            var t1: std.c.timespec = undefined;
+-            _ = std.c.clock_gettime(.MONOTONIC, &t1);
+-            const dt = @as(f64, @floatFromInt(t1.sec - t0.sec)) * 1e3 + @as(f64, @floatFromInt(t1.nsec - t0.nsec)) / 1e6;
++            const dt = mini_clock.msSince(t0);
+             const b = @min(items.len, max_batch);
+             T.ms[b] += dt;
+             T.n[b] += 1;
+diff --git a/zig/src/families/inkling2/mini_dspark.zig b/zig/src/families/inkling2/mini_dspark.zig
+index b3c358f..4bef781 100644
+--- a/zig/src/families/inkling2/mini_dspark.zig
++++ b/zig/src/families/inkling2/mini_dspark.zig
+@@ -12,6 +12,7 @@ const mm = @import("mini_model.zig");
+ const ops = @import("ops.zig");
+ 
+ const dr = lanes.drafter;
++const mini_clock = @import("mini_clock.zig");
+ const Stream = lanes.Stream;
+ const Lane = cuda.qmmf.Weight;
+ const DeviceBuffer = cuda.DeviceBuffer;
+@@ -818,13 +819,10 @@ pub const Drafter = struct {
+                 var n: [9]u64 = @splat(0);
+             };
+             try x.s.synchronize();
+-            var t0: std.c.timespec = undefined;
+-            _ = std.c.clock_gettime(.MONOTONIC, &t0);
++            const t0 = mini_clock.ns();
+             try x.holdInner(items);
+             try x.s.synchronize();
+-            var t1: std.c.timespec = undefined;
+-            _ = std.c.clock_gettime(.MONOTONIC, &t1);
+-            const dt = @as(f64, @floatFromInt(t1.sec - t0.sec)) * 1e3 + @as(f64, @floatFromInt(t1.nsec - t0.nsec)) / 1e6;
++            const dt = mini_clock.msSince(t0);
+             const b = @min(items.len, 8);
+             M.ms[b] += dt;
+             M.n[b] += 1;
+diff --git a/zig/src/platform/optional_libraries.zig b/zig/src/platform/optional_libraries.zig
+index 7e8ff06..717ce55 100644
+--- a/zig/src/platform/optional_libraries.zig
++++ b/zig/src/platform/optional_libraries.zig
+@@ -37,7 +37,7 @@ pub const all = [_]Spec{
+     item(.verbs, "RDMA verbs", if (mac) &.{"/usr/lib/librdma.dylib"} else &.{"libibverbs.so.1"}, "RoCE/RDMA gathers", if (mac) "use a macOS installation with its RDMA runtime" else "install rdma-core's libibverbs runtime and the provider for the network adapter", error.VerbsUnavailable, null, false),
+     item(.video, "TensorFold video", if (mac) &.{"libtfvideo.dylib"} else if (win) &.{"tfvideo.dll"} else &.{video_library.soname}, "video inputs (--vision)", "build the optional zig build video -Dffmpeg=PREFIX runtime against FFmpeg 9.0.2 and place it in lib beside the server; see packaging/RUNTIME.md", error.VideoLibraryUnavailable, null, true),
+     item(.jpeg, "libjpeg-turbo", if (mac) &.{"libturbojpeg.0.dylib"} else if (win) &.{"turbojpeg.dll"} else &.{"libturbojpeg.so.0"}, "JPEG inputs (--vision)", "install libjpeg-turbo 3.1.4.1 and set TENSORFOLD_LIBTURBOJPEG to its file, or put it on the documented loader path", error.JpegLibraryUnavailable, "TENSORFOLD_LIBTURBOJPEG", true),
+-    item(.webp, "libwebp", if (mac) &.{"libwebpdecoder.3.dylib"} else &.{"libwebpdecoder.so.3"}, "WebP inputs (--vision)", "install libwebp 1.6.0 and set TENSORFOLD_LIBWEBP to its decoder file, or put it on the documented loader path", error.WebpLibraryUnavailable, "TENSORFOLD_LIBWEBP", true),
++    item(.webp, "libwebp", if (mac) &.{"libwebpdecoder.3.dylib"} else if (win) &.{"webpdecoder.dll"} else &.{"libwebpdecoder.so.3"}, "WebP inputs (--vision)", "install libwebp 1.6.0 and set TENSORFOLD_LIBWEBP to its decoder file, or put it on the documented loader path", error.WebpLibraryUnavailable, "TENSORFOLD_LIBWEBP", true),
+     item(.pdfium, "PDFium", if (mac) &.{"libpdfium.dylib"} else if (win) &.{"pdfium.dll"} else &.{"libpdfium.so"}, "PDF inputs (--vision --vision-pdf)", "install PDFium (chromium/7725) in lib/ beside the server or set TENSORFOLD_LIBPDFIUM to its file", error.PdfiumLibraryUnavailable, "TENSORFOLD_LIBPDFIUM", true),
+     item(.grammar, "TensorFold grammar", if (mac) &.{"libtfgrammar.dylib"} else if (win) &.{"tfgrammar.dll"} else &.{"libtfgrammar.so"}, "structured output and required tool calls (HTTP 400 when missing)", "restore the matching release archive's lib/ directory or run zig build grammar -Dxgrammar=DIR; prepare DIR with " ++ grammar_library.clone, error.GrammarLibraryUnavailable, null, true),
+     item(.rccl, "RCCL", if (win) &.{"rccl.dll"} else &.{ "librccl.so.1", "librccl.so", "/opt/rocm/lib/librccl.so.1" }, "HIP tensor-parallel ranks", "install the RCCL runtime matching the ROCm installation; " ++ loader_path ++ "", error.RcclUnavailable, null, false),
+diff --git a/zig/src/server/device/read.zig b/zig/src/server/device/read.zig
+index f8c72fc..6a3c212 100644
+--- a/zig/src/server/device/read.zig
++++ b/zig/src/server/device/read.zig
+@@ -145,16 +145,16 @@ const win = struct {
+         var raw: ?*anyopaque = null;
+         if (create(&iid_factory1, &raw) < 0) return &.{};
+         const factory: *Com = @ptrCast(@alignCast(raw orelse return &.{}));
+-        defer _ = @as(Release, @ptrCast(factory.vtable[2]))(factory);
++        defer _ = @as(Release, @ptrCast(@alignCast(factory.vtable[2])))(factory);
+         var out: std.ArrayList(parse.Adapter) = .empty;
+         var i: u32 = 0;
+         while (i < 16) : (i += 1) {
+             var adapter: ?*Com = null;
+-            if (@as(EnumAdapters1, @ptrCast(factory.vtable[12]))(factory, i, &adapter) < 0) break;
++            if (@as(EnumAdapters1, @ptrCast(@alignCast(factory.vtable[12])))(factory, i, &adapter) < 0) break;
+             const ad = adapter orelse break;
+-            defer _ = @as(Release, @ptrCast(ad.vtable[2]))(ad);
++            defer _ = @as(Release, @ptrCast(@alignCast(ad.vtable[2])))(ad);
+             var d: Desc = undefined;
+-            if (@as(GetDesc1, @ptrCast(ad.vtable[10]))(ad, &d) < 0) continue;
++            if (@as(GetDesc1, @ptrCast(@alignCast(ad.vtable[10])))(ad, &d) < 0) continue;
+             const name = std.unicode.utf16LeToUtf8Alloc(a, std.mem.sliceTo(&d.description, 0)) catch "";
+             try out.append(a, .{ .name = name, .vendor = d.vendor, .device = d.device, .memory = d.dedicated_video, .software = (d.flags & 2) != 0 });
+         }
+-- 
+2.55.0.windows.3
+

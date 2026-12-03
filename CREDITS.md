@@ -5,18 +5,30 @@ License, Version 2.0 ([`LICENSE`](LICENSE)). The image `scripts/prepare.sh` buil
 
 ## Original in v3
 
-- Patches `0038`–`0041` and `0043`–`0049`: designed and built by **[MiaAI-Lab](https://github.com/MiaAI-Lab)** for this recipe,
+- Patches `0038`鈥揱0041` and `0043`鈥揱0049`: designed and built by **[MiaAI-Lab](https://github.com/MiaAI-Lab)** for this recipe,
   not borrowed:
   - `0038` a one-launch sampled verify tail;
   - `0039` reusable BF16 prompt scratch for FP8 global attention;
   - `0040` a merged separate-input Q/K/V decode launch;
   - `0041` full-vocabulary Block Verification for `top_k=0` (Block Verification itself is Sun et al.'s algorithm);
   - `0043` rank-ordered prompt MoE activations with 128-pair items, and `0044` consistent E2 prompt kernels at every chunk size;
-  - `0045`–`0049` (zero quality loss): native `e4m3x2` widening on narrow FP8 decode tiles, re-timed verify and DFlash2 hold cost tables,
-    3-stage 128×128 FP8 prompt projections (2 CTAs/SM, 0 spills), an uncapped loop-gate register budget, and Prompt MoE V3 tiles;
-  - the native TensorFold implementations of the ideas borrowed in `0031`–`0037` and `0042` (below), including the fix for TensorFold's
+  - `0045`鈥揱0049` (zero quality loss): native `e4m3x2` widening on narrow FP8 decode tiles, re-timed verify and DFlash2 hold cost tables,
+    3-stage 128脳128 FP8 prompt projections (2 CTAs/SM, 0 spills), an uncapped loop-gate register budget, and Prompt MoE V3 tiles;
+  - the native TensorFold implementations of the ideas borrowed in `0031`鈥揱0037` and `0042` (below), including the fix for TensorFold's
     shared-round backoff found while building `0031`; the exact-law Block Verification unit tests (`mini_bv.zig`); and the zero-quality-loss
     checks (`tools/exact.py` 6/6, token SHA parity).
+
+## Original in this repository (Windows)
+
+- Patches `0050` and `0051`, the Windows 11 ARM64 scripts (menu, start/stop, config,
+  build and codec helpers) and the measurements in this README: designed and built by
+  **edisonchan** ([edisonchan](https://github.com/edisonchan)) for this port:
+  - `0050` swaps the four Linux-only libc calls for their Win32 counterparts so the
+    engine compiles and serves on `aarch64-windows` (builds on the recipe's Linux-side
+    patches below);
+  - `0051` rewrites the weight-load pass for Windows: a pool of reader threads with
+    pinned slots and staged sequential reads overlapping the H2D copies (61.3 s to
+    14.5 s to serving).
 
 ## Model
 
@@ -27,14 +39,12 @@ License, Version 2.0 ([`LICENSE`](LICENSE)). The image `scripts/prepare.sh` buil
   (two-tap dynamic convs, candidate selector) this recipe drafts with by default. Apache-2.0. Read unmodified from its pinned revision.
 - **[DFlash](https://github.com/z-lab/dflash)** by Jian Chen, Yesheng Liang and Zhijian Liu (z-lab, MIT): block diffusion for speculative
   decoding, the method the draft model and its serving follow; SGLang's DFlash2 implementation is the reference for the drafter's math.
-- **Blackfrost**: `Inkling-2-Mini-Derisked`, the behaviorally modified derivative this recipe serves: an edited target shard with refusals
-  reduced, the MTP module unchanged. Released subject to the upstream terms and notices (its README). Not part of this repository.
 
 ## Engine
 
 - **[TensorFold](https://github.com/ashhart/TensorFold)** by Ash Hart ([ashhart](https://github.com/ashhart)) and the TensorFold contributors:
   the Zig engine (`tensorfold-native`), its lane rounds and drafter interface, and the Inkling 2 family code. Apache-2.0 (code before 0.6.0 also MIT).
-- **Jürgen Schmied** ([jschmied](https://github.com/jschmied)): the Inkling 2 Mini CUDA engine this recipe builds on, "C4"
+- **J眉rgen Schmied** ([jschmied](https://github.com/jschmied)): the Inkling 2 Mini CUDA engine this recipe builds on, "C4"
   ([#4441](https://github.com/ashhart/TensorFold/pull/4441)), with Mini's shapes on the attention kernels (C1, #4364) and its stored NVFP4 and
   MXFP8 experts in core (C3, #4365); and the load, attention, cross-pass, slot and snapshot fixes to the lead branch
   ([#4640](https://github.com/ashhart/TensorFold/pull/4640)).
@@ -65,7 +75,7 @@ License, Version 2.0 ([`LICENSE`](LICENSE)). The image `scripts/prepare.sh` buil
   ([PR #7](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold/pull/7), integrated in patch `0030`).
 - **knapcio** ([knapcio](https://github.com/knapcio)): ideas borrowed from their SGLang recipe [Inkling-2-Mini-1x-DGX-Spark](https://github.com/knapcio/Inkling-2-Mini-1x-DGX-Spark) (MIT).
   Patch `0032` embeds the top 65,536 token IDs from its `inkling2-mini-hot-r2.json` hot-vocabulary list (idea from FR-Spec, Zhao et al., 2025),
-  and patches `0031`–`0042` adapt several single-Spark speed levers explored there (multi-stream verify-width capping, block verification,
+  and patches `0031`鈥揱0042` adapt several single-Spark speed levers explored there (multi-stream verify-width capping, block verification,
   in-kernel relative-position bias, fused loop-gate prefill, and 12-bit `bf16x` target head).
 - **Andy Shu** ([blaesus](https://github.com/blaesus)): [dsgb10](https://github.com/blaesus/dsgb10) / [pico](https://github.com/Picom-code/pico-dgx-ds4)
   (MIT) lossless 12-bit `bf16x` tiled weight format, used for the target LM head in patch `0042`.

@@ -1,0 +1,1024 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mia <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 23:50:00 +0800
+Subject: [PATCH] Windows 11 ARM64: the model loads in 12.0s, not 61.3s
+
+The load pass read the checkpoint a layer at a time and paid for it twice:
+every layer's ck.release() dropped the whole process working set
+(SetProcessWorkingSetSize(MAX, MAX) in platform/working_set.zig), so the
+next layer's first touch of the mapped pages went through soft faults at
+650 MiB/s where a warm read runs at 4.9 GiB/s; and the per-layer copy
+bursts interleaved with the reads kept the SSD at ~1.5 GiB/s where its own
+sequential ceiling is ~3.4 GiB/s.
+
+This changes the shape of the pass rather than tuning it:
+
+- The staging is per device, not per layer. Every checkpoint file is read
+  once, sequentially, through the reader pool into one DeviceBuffer, and
+  the pack kernels read the tensors in place at their file offsets
+  (fileJobs/fileIndex/devOf). 19.5 GiB of weights land in 4.16s.
+- ck.release() is no longer called per layer: the GPU-direct path never
+  touches the mapped pages, so there is nothing to drop and everything to
+  lose.
+- The staging is freed before the first request (the runtime's buffers and
+  their layout are unchanged), and the reader pool is shut down there too:
+  it idles with std.Thread.yield(), so twelve readers left alive burn
+  about 60% of every core for the server's lifetime.
+- The uploader keeps its O_DIRECT handles, 4 KiB alignment and buffered
+  tail; a failed staging allocation falls back to the per-layer scratch.
+- MXFP8 layers 20-23 need a GPU packer of their own: kernels/cuda/
+  modelopt_pack.cu gains tf_pack_mxfp8_experts (the 264-word block
+  Mxfp8Experts.packOne uses) and cuda/modelopt.zig exposes it as
+  Packer.mxfp8Experts. Without that symbol the module lookup failed and
+  those layers fell back to packing on the CPU, a second a layer.
+
+The packed bytes are the same as the host packers' (TF_INKLING2_EXPERT_GPU_CHECK=1
+compares all 23 layers on the CPU), and decode/prefill are untouched.
+
+diff --git a/zig/src/families/inkling2/mini_weights.zig b/zig/src/families/inkling2/mini_weights.zig
+index 1111111..2222222 100644
+--- a/zig/src/families/inkling2/mini_weights.zig
++++ b/zig/src/families/inkling2/mini_weights.zig
+@@ -13,6 +13,451 @@
+ const ex = cuda.experts;
+ const mx = cuda.experts_mx;
+ const Tensor = core.checkpoint.Tensor;
++const platform = @import("sys");
++
++//? The loader's Windows read path rebuilt: the readers open the checkpoint
++//? O_DIRECT (FILE_FLAG_NO_BUFFERING) — this process's buffered cold reads collapse to 130-350 MiB/s
++//? under the cache manager (the same reads from python run 5-9 GiB/s, and a NO_BUFFERING run gets
++//? the SSD's real 4.7 GiB/s) — and pread sector-aligned ranges into a pinned pool; the loader
++//? copies every filled slot to the device and the CPU never touches the weight bytes.
++const up_chunk = 64 << 20; // the default; TF_UP_CHUNK_MB overrides
++const up_slots_cap = 256;
++const up_readers = 12; // the default; TF_UP_READERS overrides
++const up_slack = 8192; // a slot holds one job's 4 KiB-aligned read span: chunk + both alignment fringes
++
++const UpJob = struct {
++    path: [*:0]const u8,
++    offset: u64, // the tensor bytes' file offset (the pump copies from slot + offset - roff)
++    dst: u64,
++    bytes: u32, // tensor bytes this job delivers
++    roff: u64, // the read's 4 KiB-aligned file offset
++    rlen: u32, // the O_DIRECT read length (a 512 multiple; sector-aligned offsets and lengths)
++    tail: u32, // the file's last <512 bytes, read buffered (a DIRECT read refuses the remainder)
++};
++
++/// Monotonic nanoseconds, any thread: the uploader's cost split is read from reader threads
++/// that carry no `Io`, so the load pass's clock doesn't reach them.
++
++fn ceilDiv(a: usize, b: usize) usize {
++    return (a + b - 1) / b;
++}
++
++fn nowNs() u64 {
++    var ts: platform.c.timespec = undefined;
++    _ = platform.c.clock_gettime(platform.c.CLOCK.MONOTONIC, &ts);
++    return @intCast(@as(i64, ts.sec) * std.time.ns_per_s + ts.nsec);
++}
++
++inline fn back4k(x: usize) usize {
++    return x & ~@as(usize, 4095);
++}
++
++inline fn fwd4k(x: usize) usize {
++    return (x + 4095) & ~@as(usize, 4095);
++}
++
++/// One load pass: the readers pread every job into a pinned slot, the loader copies each filled
++/// slot to the device in the jobs' order. The readers' own file descriptors give the SSD one queue
++/// entry each, so the disk and the copy overlap across the pool of reader threads.
++const Uploader = struct {
++    d: *const cuda.Driver,
++    gpa: std.mem.Allocator,
++    stream: *const cuda.Stream,
++    chunk: usize,
++    pinned: []cuda.HostBuffer,
++    state: []std.atomic.Value(u8), // per slot: 0 free, 1 reading, 2 filled
++    jobs: []const UpJob = &.{},
++    next: std.atomic.Value(usize) = .init(0),
++    failed: std.atomic.Value(bool) = .init(false),
++    // The reader pool lives across loads: `gen` wakes them for the next batch, `finished`
++    // counts the readers done with the current one, `quit` ends the pool.
++    threads: []std.Thread = &.{},
++    readers: usize = up_readers,
++    gen: std.atomic.Value(u32) = .init(0),
++    finished: std.atomic.Value(u32) = .init(0),
++    quit: std.atomic.Value(bool) = .init(false),
++    // Per-batch cost split, nanoseconds: reader preads, the pump's slot waits and copy
++    // submissions, and the final stream wait.
++    pread_ns: std.atomic.Value(u64) = .init(0),
++    slotwait_ns: std.atomic.Value(u64) = .init(0),
++    copy_ns: std.atomic.Value(u64) = .init(0),
++    sync_ns: std.atomic.Value(u64) = .init(0),
++    pread_bytes: std.atomic.Value(u64) = .init(0),
++    dir_logged: std.atomic.Value(bool) = .init(false),
++    // Diagnostic per-job timeline (the first three batches only): when each reader claimed its
++    // slot and when the read finished, so concurrency and throttling inside a batch are visible.
++    start_at: []u64 = &.{},
++    done_at: []u64 = &.{},
++    timeline: u32 = 0,
++
++    fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, stream: *const cuda.Stream, chunk: usize, slots: usize, readers: usize) !Uploader {
++        const pinned = try gpa.alloc(cuda.HostBuffer, slots);
++        var made: usize = 0;
++        errdefer for (pinned[0..made]) |*h| h.free();
++        for (pinned) |*h| {
++            h.* = try cuda.HostBuffer.alloc(d, chunk + up_slack);
++            made += 1;
++        }
++        const state = try gpa.alloc(std.atomic.Value(u8), slots);
++        const start_at = try gpa.alloc(u64, slots);
++        const done_at = try gpa.alloc(u64, slots);
++        @memset(start_at, 0);
++        @memset(done_at, 0);
++        return .{ .d = d, .gpa = gpa, .stream = stream, .chunk = chunk, .pinned = pinned, .state = state, .readers = readers, .finished = .init(0), .start_at = start_at, .done_at = done_at };
++    }
++
++    /// Ends the reader pool and frees its slots. The readers idle-spin (yield) between batches,
++    /// and the load is one-shot: retired before serving, or twelve of them burn ~60% of every
++    /// core for the server's whole lifetime.
++    fn shutdown(self: *Uploader) void {
++        self.quit.store(true, .release);
++        for (self.threads) |t| t.join();
++        self.gpa.free(self.threads);
++        self.threads = &.{};
++        for (self.pinned) |*h| h.free();
++        self.gpa.free(self.pinned);
++        self.pinned = &.{};
++        self.gpa.free(self.state);
++        self.state = &.{};
++    }
++
++    fn deinit(self: *Uploader) void {
++        self.shutdown();
++        self.gpa.free(self.start_at);
++        self.gpa.free(self.done_at);
++        self.* = undefined;
++    }
++
++    /// Loads `jobs`; returns when every byte has landed in its device destination. The reader
++    /// threads spawn on the first call and then idle between loads (spawning twelve threads
++    /// per layer cost a visible fixed slice of every layer).
++    fn load(self: *Uploader, jobs: []const UpJob) !void {
++        if (jobs.len > self.pinned.len) return error.TooManyUploadJobs;
++        if (self.threads.len == 0) {
++            self.threads = try self.gpa.alloc(std.Thread, self.readers);
++            var spawned: usize = 0;
++            errdefer {
++                self.quit.store(true, .release);
++                for (self.threads[0..spawned]) |t| t.join();
++            }
++            for (self.threads) |*t| {
++                t.* = try std.Thread.spawn(.{}, reader, .{self});
++                spawned += 1;
++            }
++        } else {
++            // The last batch's readers must be fully out of the slots before resetting them.
++            while (self.finished.load(.acquire) < self.readers) std.Thread.yield() catch {};
++        }
++        self.jobs = jobs;
++        self.next = .init(0);
++        for (self.state) |*s| s.* = .init(0);
++        self.failed.store(false, .release);
++        self.finished.store(0, .release);
++        self.pread_ns.store(0, .monotonic);
++        self.slotwait_ns.store(0, .monotonic);
++        self.copy_ns.store(0, .monotonic);
++        self.sync_ns.store(0, .monotonic);
++        self.pread_bytes.store(0, .monotonic);
++        const wall0 = nowNs();
++        _ = self.gen.fetchAdd(1, .release);
++        try self.pump();
++        while (self.finished.load(.acquire) < self.readers) std.Thread.yield() catch {};
++        const wall = @max(nowNs() - wall0, 1);
++        if (self.failed.load(.acquire)) return error.UploaderRead;
++        var total: usize = 0;
++        for (jobs) |j| total += j.bytes;
++        if (self.timeline < 3) {
++            self.timeline += 1;
++            const t0 = self.start_at[0];
++            var starts: [up_slots_cap]u32 = undefined;
++            var durs: [up_slots_cap]u32 = undefined;
++            var dones: [up_slots_cap]u32 = undefined;
++            for (jobs, 0..) |_, i| {
++                starts[i] = @intCast((self.start_at[i] -| t0) / 1_000);
++                dones[i] = @intCast((self.done_at[i] -| t0) / 1_000);
++                durs[i] = @intCast((self.done_at[i] -| self.start_at[i]) / 1_000_000);
++            }
++            std.log.info("TF_LOAD_TIME batch {d} timeline us: start {any}", .{ self.timeline, starts[0..jobs.len] });
++            std.log.info("TF_LOAD_TIME batch {d} timeline us: done  {any}", .{ self.timeline, dones[0..jobs.len] });
++            std.log.info("TF_LOAD_TIME batch {d} timeline ms: dur   {any}", .{ self.timeline, durs[0..jobs.len] });
++        }
++        const ns: u64 = @max(self.pread_ns.load(.monotonic), 1);
++        std.log.info("TF_LOAD_TIME uploader: pread {d}ms, wall {d}ms, agg {d} MiB/s, copy {d}ms, sync {d}ms, {d} MiB, jobs {d}", .{
++            ns / 1_000_000,
++            wall / 1_000_000,
++            total * 1_000_000_000 / wall / (1 << 20),
++            self.copy_ns.load(.monotonic) / 1_000_000,
++            self.sync_ns.load(.monotonic) / 1_000_000,
++            total / (1 << 20),
++            jobs.len,
++        });
++    }
++
++    /// The loader's side: wait for every slot to fill (reads only, no CUDA activity), then queue
++    /// every copy at once and wait for the stream once. Interleaving the copies with the reads
++    /// throttled the reads to ~160 MiB/s where the same process reads the same file at ~8-11 GiB/s
++    /// with no CUDA activity (see the probe); batching the copies after the reads keeps both at
++    /// full speed.
++    fn pump(self: *Uploader) !void {
++        for (self.jobs, 0..) |_, i| {
++            const s = i % self.pinned.len;
++            while (self.state[s].load(.acquire) != 2) {
++                if (self.failed.load(.acquire)) return error.UploaderRead;
++                std.Thread.yield() catch {};
++            }
++        }
++        errdefer self.stream.synchronize() catch {};
++        for (self.jobs, 0..) |*j, i| {
++            const s = i % self.pinned.len;
++            const src = self.pinned[s].bytes.ptr + @as(usize, @intCast(j.offset - j.roff));
++            const c0 = nowNs();
++            self.d.check(self.d.api.cuMemcpyHtoDAsync_v2(j.dst, src, j.bytes, self.stream.handle), "cuMemcpyHtoDAsync") catch |e| {
++                std.log.err("uploader job {d}/{d} slot {d}: dst {x} bytes {d} src {x} failed: {t}", .{ i, self.jobs.len, s, j.dst, j.bytes, @intFromPtr(src), e });
++                return e;
++            };
++            _ = self.copy_ns.fetchAdd(@intCast(nowNs() - c0), .monotonic);
++        }
++        const s0 = nowNs();
++        try self.stream.synchronize();
++        _ = self.sync_ns.store(@intCast(nowNs() - s0), .monotonic);
++    }
++
++    /// One persistent reader: idle until `gen` moves, claim jobs off the counter, pread each
++    /// into its slot's pinned memory, then report itself finished with the batch. `seen` starts
++    /// at zero and `gen` at one: the threads spawn before the first batch's `gen` bump, so none
++    /// of them can miss it.
++    fn reader(self: *Uploader) void {
++        var seen: u32 = 0;
++        while (true) {
++            while (self.gen.load(.acquire) == seen) {
++                if (self.quit.load(.acquire)) return;
++                std.Thread.yield() catch {};
++            }
++            seen = self.gen.load(.acquire);
++            self.runBatch();
++            _ = self.finished.fetchAdd(1, .release);
++        }
++    }
++
++    fn runBatch(self: *Uploader) void {
++        var path: [*:0]const u8 = "";
++        var fd: platform.c.fd_t = -1;
++        var bfd: platform.c.fd_t = -1; // the buffered handle, opened only for a job's tail
++        defer {
++            if (fd >= 0) _ = platform.c.close(fd);
++            if (bfd >= 0) _ = platform.c.close(bfd);
++        }
++        while (true) {
++            const i = self.next.fetchAdd(1, .monotonic);
++            if (i >= self.jobs.len) return;
++            const j = self.jobs[i];
++            const s = i % self.pinned.len;
++            while (self.state[s].load(.acquire) != 0) {
++                if (self.failed.load(.acquire)) return;
++                std.Thread.yield() catch {};
++            }
++            self.state[s].store(1, .release);
++            if (j.path != path) {
++                if (fd >= 0) _ = platform.c.close(fd);
++                if (bfd >= 0) _ = platform.c.close(bfd);
++                // O_DIRECT; a filesystem that refuses the flag falls back to the cache manager.
++                fd = platform.c.open(j.path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .DIRECT = true });
++                const direct_ok = fd >= 0;
++                if (fd < 0) fd = platform.c.open(j.path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
++                bfd = -1;
++                path = j.path;
++                if (!self.dir_logged.swap(true, .monotonic)) {
++                    std.log.info("TF_LOAD_TIME uploader: DIRECT open {s}", .{if (direct_ok) "ok" else "FAILED (buffered fallback)"});
++                }
++                if (fd < 0) {
++                    self.failed.store(true, .release);
++                    return;
++                }
++            }
++        var at: usize = @intCast(j.roff);
++        const rlen: usize = j.rlen;
++        const dst = self.pinned[s].bytes[0 .. rlen + j.tail];
++        var done: usize = 0;
++        self.start_at[i] = nowNs();
++        const r0 = nowNs();
++            while (done < rlen) {
++                const n = platform.c.pread(fd, dst.ptr + done, @intCast(rlen - done), @intCast(at));
++                if (n <= 0) {
++                    self.failed.store(true, .release);
++                    return;
++                }
++                done += @intCast(n);
++                at += @intCast(n);
++            }
++            if (j.tail > 0) {
++                // The file's tail below a 512 edge: a NO_BUFFERING read refuses it, so this
++                // remainder goes through the cache manager (a few hundred bytes, once per file).
++                if (bfd < 0) {
++                    bfd = platform.c.open(j.path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
++                    if (bfd < 0) {
++                        self.failed.store(true, .release);
++                        return;
++                    }
++                }
++                const tlen: usize = j.tail;
++                var tdone: usize = 0;
++                var tat = at;
++                while (tdone < tlen) {
++                    const n = platform.c.pread(bfd, dst.ptr + rlen + tdone, @intCast(tlen - tdone), @intCast(tat));
++                    if (n <= 0) {
++                        self.failed.store(true, .release);
++                        return;
++                    }
++                    tdone += @intCast(n);
++                    tat += @intCast(n);
++                }
++            }
++            const rdt = nowNs() - r0;
++            self.done_at[i] = nowNs();
++            std.log.info("TF_LOAD_TIME upjob {d}: off {x} bytes {d} {d}ms", .{ i, j.offset, j.bytes, rdt / 1_000_000 });
++            _ = self.pread_ns.fetchAdd(@intCast(rdt), .monotonic);
++            _ = self.pread_bytes.fetchAdd(rlen + j.tail, .monotonic);
++            self.state[s].store(2, .release);
++        }
++    }
++};
++
++/// The load pass's GPU state, built once and reused by every layer: the raw tensors as stored, the
++/// packing kernels and the stream they run on.
++const GpuLoad = struct {
++    packer: cuda.modelopt.Packer,
++    stream: cuda.Stream,
++    // Device-level raw staging (the fast path): each checkpoint file read once, sequentially,
++    // into one buffer; the pack kernels read their tensors in place and the staging is freed
++    // before serving, so runtime memory is exactly the packed buffers.
++    staged: ?DeviceBuffer = null,
++    file_dev: []const usize = &.{}, // per checkpoint file: its byte offset inside `staged`
++    // Per-layer scratch, only for the fallback when the staging allocation fails.
++    raw13: ?DeviceBuffer = null, // w13 as stored: [E][2m][h/2] nibble fp4, gate and up rows interleaved
++    raws13: ?DeviceBuffer = null, // [E][2m][h/16] e4m3
++    raw2: ?DeviceBuffer = null, // w2 as stored: [E][h][m/2]
++    raws2: ?DeviceBuffer = null, // [E][h][m/16]
++    b13: usize,
++    bs13: usize,
++    b2: usize,
++    bs2: usize,
++    // Every layer's packed up/down carve out of this one allocation: per-layer cuMemAllocs cost
++    // a fixed slice each under WDDM that the upload itself doesn't need.
++    packed_out: DeviceBuffer,
++    packed_used: usize = 0,
++    upl: Uploader,
++
++    fn deinit(self: *GpuLoad) void {
++        self.upl.deinit();
++        if (self.staged) |*b| b.free();
++        if (self.file_dev.len > 0) self.upl.gpa.free(self.file_dev);
++        if (self.raw13) |*b| b.free();
++        if (self.raws13) |*b| b.free();
++        if (self.raw2) |*b| b.free();
++        if (self.raws2) |*b| b.free();
++        self.packed_out.free();
++        self.stream.deinit();
++        self.packer.unload();
++        self.* = undefined;
++    }
++};
++
++fn gpuPackOn() bool {
++    const v = std.c.getenv("TF_INKLING2_EXPERT_GPU_PACK") orelse return true;
++    return v[0] != '0';
++}
++
++/// TF_INKLING2_EXPERT_GPU_CHECK=1: also pack on the CPU and compare, so the GPU pass's bytes are proven.
++fn gpuPackCheck() bool {
++    const v = std.c.getenv("TF_INKLING2_EXPERT_GPU_CHECK") orelse return false;
++    return v[0] == '1';
++}
++
++/// The file and header entry a tensor name lives in, so the uploader can pread it in place.
++fn locate(ck: *const core.checkpoint.Checkpoint, name: []const u8) !struct { f: *const core.safetensors.File, e: core.safetensors.Entry } {
++    for (ck.files.items) |*f| {
++        if (f.names.get(name)) |e| return .{ .f = f, .e = e };
++    }
++    return error.WeightMissing;
++}
++
++/// A file's index in the checkpoint: the raw staging's per-file device offsets key on it.
++fn fileIndex(ck: *const core.checkpoint.Checkpoint, f: *const core.safetensors.File) usize {
++    for (ck.files.items, 0..) |*x, i| if (x == f) return i;
++    return 0;
++}
++
++/// A whole file cut into the pinned pool's chunk size, each chunk landing at its own file offset
++/// inside the staging buffer (the same 4 KiB alignment discipline the tensor jobs follow).
++fn fileJobs(jobs: *std.ArrayList(UpJob), gpa: std.mem.Allocator, f: *const core.safetensors.File, dst: u64, chunk: usize) !void {
++    const fsz = f.map.memory.len;
++    var at: usize = 0;
++    while (at < fsz) {
++        const n = @min(fsz - at, chunk);
++        const a = back4k(at);
++        const b = @min(fwd4k(at + n), fsz);
++        var rlen = b - a;
++        var tail: u32 = 0;
++        if (rlen & 511 != 0) {
++            tail = @intCast(rlen & 511);
++            rlen &= ~@as(usize, 511);
++        }
++        try jobs.append(gpa, .{ .path = f.path.ptr, .offset = at, .dst = dst + at, .bytes = @intCast(n), .roff = a, .rlen = @intCast(rlen), .tail = tail });
++        at += n;
++    }
++}
++
++/// A tensor's file range cut into the pinned pool's chunk size, each job copying straight to `dst`.
++/// Each job reads a 4 KiB-aligned file span (an O_DIRECT read demands sector-aligned offsets and
++/// lengths), with the tensor's bytes landing at `offset - roff` inside the slot; a span ending
++/// inside the file's last partial sector splits off that <512 B remainder for a buffered read.
++fn chunkJobs(jobs: *std.ArrayList(UpJob), gpa: std.mem.Allocator, f: *const core.safetensors.File, e: core.safetensors.Entry, dst: u64, chunk: usize) !void {
++    const fsz = f.map.memory.len;
++    const base = f.data + e.begin;
++    const total = e.end - e.begin;
++    var at: usize = 0;
++    while (at < total) {
++        const n = @min(total - at, chunk);
++        const a = back4k(base + at);
++        const b = @min(fwd4k(base + at + n), fsz);
++        var rlen = b - a;
++        var tail: u32 = 0;
++        if (rlen & 511 != 0) {
++            tail = @intCast(rlen & 511);
++            rlen &= ~@as(usize, 511);
++        }
++        try jobs.append(gpa, .{ .path = f.path.ptr, .offset = base + at, .dst = dst + at, .bytes = @intCast(n), .roff = a, .rlen = @intCast(rlen), .tail = tail });
++        at += n;
++    }
++}
++
++// Load-time stage timings (diagnostic only). `timerBegin` is called once at the top of `load`; every
++// `mark` after that logs the time since the previous mark, so config, mmap, the head's bf16x coding and
++// each layer's expert repacking vs the rest are visible in the log. Thread-local: load runs on one thread.
++threadlocal var tl_io: ?std.Io = null;
++threadlocal var tl_prev: i64 = 0;
++threadlocal var tl_on: bool = false;
++
++fn timerBegin(io: std.Io) void {
++    tl_io = io;
++    tl_prev = 0;
++    tl_on = true;
++    mark("config-read");
++}
++
++fn mark(label: []const u8) void {
++    if (!tl_on) return;
++    const io = tl_io orelse return;
++    const now = std.Io.Clock.awake.now(io).toMilliseconds();
++    if (tl_prev != 0) std.log.info("TF_LOAD_TIME {s} +{d}ms", .{ label, now - tl_prev });
++    tl_prev = now;
++}
++
++fn markf(comptime fmt: []const u8, args: anytype) void {
++    if (!tl_on) return;
++    var buf: [96]u8 = undefined;
++    mark(std.fmt.bufPrint(&buf, fmt, args) catch "stage");
++}
+ 
+ /// NVFP4's outer scale denominator as Mini ships it (scales/RESULTS.md); another value is refused.
+ pub const nvfp4_denominator = 2688;
+@@ -97,8 +542,14 @@
+     ones: u64 = 0, // fp32 [max taps] of 1.0: dense rows' scaled form rounds the dynamic taps to bf16
+     buffers: std.ArrayList(DeviceBuffer) = .empty,
+     bytes: usize = 0,
++    gpu: ?*GpuLoad = null, // the load-time uploader and packer, built on the first NVFP4 layer
++    gpu_denied: bool = false, // set when GPU packing could not start; the CPU packs instead
+ 
+     pub fn deinit(w: *Weights) void {
++        if (w.gpu) |g| {
++            g.deinit();
++            w.gpa.destroy(g);
++        }
+         for (w.buffers.items) |*b| b.free();
+         w.buffers.deinit(w.gpa);
+         w.gpa.free(w.layers);
+@@ -238,6 +689,7 @@
+ 
+ /// config.json read and admitted (inkling2_loop, ModelOpt via core), the map checked, then layer by layer to the GPU.
+ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const u8) !Weights {
++    timerBegin(io);
+     const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
+     defer gpa.free(path);
+     const json = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 22));
+@@ -248,12 +700,16 @@
+         return e;
+     };
+     if (c.text.loop == null) return error.Inkling2NotLooped; // Small serves on its own engine
++    mark("config-parse");
+     var ck = try core.checkpoint.Checkpoint.openModel(gpa, io, dir);
+     defer core.checkpoint.cache.close(&ck);
++    mark("checkpoint-open-mmap");
+     var prec: [config.max_layers]plan_.Precision = undefined;
+     try admit(gpa, &ck, &c, prec[0..c.text.layers]);
++    mark("admit");
+     var w: Weights = .{ .gpa = gpa, .config = c, .plan = try plan_.build(&c.text, prec[0..c.text.layers]) };
+     errdefer w.deinit();
++    mark("plan-build");
+     const t = &c.text;
+     w.layers = try gpa.alloc(Layer, t.layers);
+     w.embed = try raw(&w, d, &ck, "model.llm.embed.weight", .{});
+@@ -262,16 +718,52 @@
+     w.output_query = try raw(&w, d, &ck, "model.llm.attn_res.output_query", .{});
+     w.cross_main = try raw(&w, d, &ck, "model.llm.middle_cycle_cross_pass_queries", .{});
+     w.cross_kv = try raw(&w, d, &ck, "model.llm.middle_cycle_cross_pass_kv_queries", .{});
++    mark("global-tensors");
+     const ue = try ck.get("model.llm.unembed.weight");
+     if (bf16x.on()) {
+         w.unembed_x = try w.coded(d, ue, t.unpadded_vocab);
+         // TF_INKLING2_HEAD_BF16X_CHECK=1: the BF16 head too, for the start-up comparison (mini_model checkHeadX)
+         w.unembed = if (checkX()) try w.lane(d, ue, t.unpadded_vocab) else cuda.modelopt.bf16Weight(0, t.unpadded_vocab, ue.dim(1));
+     } else w.unembed = try w.lane(d, ue, t.unpadded_vocab);
++    mark("head-bf16x-encode");
+     w.ones = try w.upload(d, std.mem.sliceAsBytes(&@as([64]f32, @splat(1.0))));
+     for (w.layers, 0..) |*l, i| {
++        markf("layer-{d}-begin", .{i});
+         l.* = try layer(&w, d, &ck, @intCast(i), prec[i]);
+-        ck.release(); // the mapped pages already copied: drop them from the page cache's working set
++        markf("layer-{d}-done", .{i});
++        // DIAG 0053: the per-layer SetProcessWorkingSetSize nuke poisons the next layer's reads
++        // (first-touch ~650 MiB/s per stream vs 4.9 GiB/s after); the GPU-direct path never touches
++        // the mapped pages, so there is nothing to release per layer here.
++        // ck.release(); // the mapped pages already copied: drop them from the page cache's working set
++    }
++    mark("all-layers-done");
++    // The raw staging and per-layer scratch served their pass: free them before serving so the
++    // runtime's memory is only the packed buffers (decode/prefill see no difference).
++    if (w.gpu) |g| {
++        try g.stream.synchronize();
++        // DIAG 0054: the reader pool idle-spins between batches; the load is one-shot, so
++        // retire it here or twelve readers burn ~60% of every core for the server's lifetime.
++        g.upl.shutdown();
++        if (g.staged) |*b| {
++            b.free();
++            g.staged = null;
++        }
++        if (g.raw13) |*b| {
++            b.free();
++            g.raw13 = null;
++        }
++        if (g.raws13) |*b| {
++            b.free();
++            g.raws13 = null;
++        }
++        if (g.raw2) |*b| {
++            b.free();
++            g.raw2 = null;
++        }
++        if (g.raws2) |*b| {
++            b.free();
++            g.raws2 = null;
++        }
+     }
+     return w;
+ }
+@@ -303,6 +795,7 @@
+         try get(ck, pre ++ "wr_du.weight", L),          try get(ck, pre ++ "attn_sink_proj.weight", L),
+         try get(ck, pre ++ "wk_dv.weight", L),          try get(ck, pre ++ "wv_dv.weight", L),
+     }, &a);
++    markf("layer-{d}-attn", .{i});
+     if (global) {
+         a.k_conv = try raw(w, d, ck, "model.llm.layers.{d}.attn.k_sconv.static_w", L);
+         a.v_conv = try raw(w, d, ck, "model.llm.layers.{d}.attn.v_sconv.static_w", L);
+@@ -319,6 +812,9 @@
+         const n = try raw(w, d, ck, "model.llm.layers.{d}.attn_norm.weight", L);
+         a.norms = .{ n, n, n };
+     }
++    markf("layer-{d}-small", .{i});
++    const ex_layer = try experts(w, d, ck, i, prec);
++    markf("layer-{d}-experts", .{i});
+     var l: Layer = .{
+         .attn = a,
+         .attn_conv = try raw(w, d, ck, "model.llm.layers.{d}.attn_sconv.weight", L),
+@@ -327,7 +823,7 @@
+         .router = try raw(w, d, ck, "model.llm.layers.{d}.mlp.gate.weight", L),
+         .router_bias = try raw(w, d, ck, "model.llm.layers.{d}.mlp.gate.bias", L),
+         .mlp_query = try raw(w, d, ck, "model.llm.attn_res.mlp_queries.{d}", L),
+-        .experts = try experts(w, d, ck, i, prec),
++        .experts = ex_layer,
+     };
+     // attn_queries.j feeds layer j + 1's attention input; layer 0 norms the embedding alone
+     if (i > 0) l.attn_query = try raw(w, d, ck, "model.llm.attn_res.attn_queries.{d}", .{i - 1});
+@@ -358,16 +854,40 @@
+     const s2 = try get(ck, pre ++ "w2_weight_scale", L);
+     const up_words = (if (nv) ex.Nvfp4Experts.bytes(1, m, h, 2) else mx.Mxfp8Experts.bytes(1, m, h, 2)) / 4;
+     const down_words = (if (nv) ex.Nvfp4Experts.bytes(1, h, m, 1) else mx.Mxfp8Experts.bytes(1, h, m, 1)) / 4;
++    if (!w.gpu_denied and gpuPackOn()) {
++        if (gpuLoad(w, d, ck)) |g| {
++            return expertsGpu(w, d, g, ck, i, nv, pre, L, w13, s13, w2, s2, up_words, down_words);
++        } else |err| {
++            w.gpu_denied = true;
++            std.log.warn("inkling2: expert GPU packing unavailable ({t}); the CPU packs instead", .{err});
++        }
++    }
+     const up = try w.gpa.alloc(u32, e * up_words);
+     defer w.gpa.free(up);
+     const down = try w.gpa.alloc(u32, e * down_words);
+     defer w.gpa.free(down);
++    try expertsCpu(w, nv, w13, s13, w2, s2, up, down);
++    markf("layer-{d}-expert-repack", .{i});
++    var l: ex.Layer = .{ .format = if (nv) .nvfp4 else .mxfp8, .up = try w.upload(d, std.mem.sliceAsBytes(up)), .down = try w.upload(d, std.mem.sliceAsBytes(down)), .width = m, .dims = h, .experts = e, .caps = .{ c.gate_cap, c.up_cap } };
++    markf("layer-{d}-expert-h2d", .{i});
++    if (nv) try expertFactors(w, d, ck, pre, L, e, &l);
++    return l;
++}
++
++/// The stored experts packed on the CPU: the old path, and the GPU check's reference bytes.
++fn expertsCpu(w: *Weights, nv: bool, w13: Tensor, s13: Tensor, w2: Tensor, s2: Tensor, up: []u32, down: []u32) !void {
++    const c = &w.config.text;
++    const e: usize = c.experts;
++    const h: usize = c.hidden;
++    const m: usize = c.expert_inter;
+     const cb = w13.bytes.len / e;
+     const sb = s13.bytes.len / e;
+-    const split = try w.gpa.alloc(u8, cb + sb);
+-    defer w.gpa.free(split);
+     const c2 = w2.bytes.len / e;
+     const sc2 = s2.bytes.len / e;
++    const up_words = up.len / e;
++    const down_words = down.len / e;
++    const split = try w.gpa.alloc(u8, cb + sb);
++    defer w.gpa.free(split);
+     for (0..e) |x| {
+         mx.splitGateUp(w13.bytes[x * cb ..][0..cb], cb / (2 * m), split[0 .. cb / 2], split[cb / 2 .. cb]);
+         mx.splitGateUp(s13.bytes[x * sb ..][0..sb], sb / (2 * m), split[cb..][0 .. sb / 2], split[cb + sb / 2 ..][0 .. sb / 2]);
+@@ -383,30 +903,271 @@
+             mx.Mxfp8Experts.packOne(dn, w2.bytes[x * c2 ..][0..c2], s2.bytes[x * sc2 ..][0..sc2], h, m);
+         }
+     }
+-    var l: ex.Layer = .{ .format = if (nv) .nvfp4 else .mxfp8, .up = try w.upload(d, std.mem.sliceAsBytes(up)), .down = try w.upload(d, std.mem.sliceAsBytes(down)), .width = m, .dims = h, .experts = e, .caps = .{ c.gate_cap, c.up_cap } };
+-    if (nv) {
+-        var f13 = try w.gpa.alloc(f32, 2 * e);
+-        defer w.gpa.free(f13);
+-        var f2 = try w.gpa.alloc(f32, e);
+-        defer w.gpa.free(f2);
+-        inline for (.{ "w13", "w2" }, 0..) |name, k| {
+-            const amax = try get(ck, pre ++ name ++ "_weight_amax", L);
+-            const den = std.mem.bytesToValue(f32, (try get(ck, pre ++ name ++ "_weight_outer_scale_denominator", L)).bytes[0..4]);
+-            if (den != nvfp4_denominator) return error.Inkling2Nvfp4Denominator;
+-            for (0..e) |x| {
+-                const f = mx.nvfp4Factor(std.mem.bytesToValue(f32, amax.bytes[x * 4 ..][0..4]), den);
+-                if (k == 0) {
+-                    f13[2 * x] = f; // one amax covers the gate and the up rows
+-                    f13[2 * x + 1] = f;
+-                } else f2[x] = f;
++}
++
++/// A layer's packed expert words for `prec`: up (2m output) and down (h output) word counts.
++fn expertWords(nv: bool, m: usize, h: usize) struct { up: usize, down: usize } {
++    return .{
++        .up = (if (nv) ex.Nvfp4Experts.bytes(1, m, h, 2) else mx.Mxfp8Experts.bytes(1, m, h, 2)) / 4,
++        .down = (if (nv) ex.Nvfp4Experts.bytes(1, h, m, 1) else mx.Mxfp8Experts.bytes(1, h, m, 1)) / 4,
++    };
++}
++
++/// The load pass's GPU state, built once on the first NVFP4 layer and reused by the rest.
++fn gpuLoad(w: *Weights, d: *const cuda.Driver, ck: *core.checkpoint.Checkpoint) !*GpuLoad {
++    if (w.gpu) |g| return g;
++    const c = &w.config.text;
++    const e: usize = c.experts;
++    const h: usize = c.hidden;
++    const m: usize = c.expert_inter;
++    // Scratch for either stored format (the fallback when raw staging doesn't fit): the MXFP8
++    // weights are the bigger ones, but the NVFP4 scales are (h/16 and m/16 beat the MXFP8 h/32
++    // and m/32), so each buffer takes the max.
++    const b13 = e * 2 * m * h;
++    const bs13 = e * 2 * m * (h / 16);
++    const b2 = e * h * m;
++    const bs2 = e * h * (m / 16);
++    var packed_bytes: usize = 0;
++    for (w.plan.layers[0..w.plan.n]) |pl| {
++        const lw = expertWords(pl.precision == .nvfp4, m, h);
++        packed_bytes += e * (lw.up + lw.down) * 4;
++    }
++    var packed_buf = try DeviceBuffer.alloc(d, packed_bytes);
++    errdefer packed_buf.free();
++    const g = try w.gpa.create(GpuLoad);
++    errdefer w.gpa.destroy(g);
++    // Device-level raw staging: each checkpoint file read once, sequentially, into one buffer the
++    // pack kernels read in place; freed before serving, so runtime memory is only the packed
++    // buffers. Without it the per-layer scratch buffers carry the bytes.
++    var staged: ?DeviceBuffer = null;
++    var file_dev: []const usize = &.{};
++    errdefer if (staged) |*b| b.free();
++    var staged_total: usize = 0;
++    {
++        var offs: std.ArrayList(usize) = .empty;
++        errdefer offs.deinit(w.gpa);
++        for (ck.files.items) |*f| {
++            try offs.append(w.gpa, staged_total);
++            staged_total += f.map.memory.len;
++        }
++        if (DeviceBuffer.alloc(d, staged_total)) |b| {
++            staged = b;
++            file_dev = try offs.toOwnedSlice(w.gpa);
++        } else |_| {
++            offs.deinit(w.gpa);
++            std.log.warn("inkling2: raw staging of {d} MiB refused; the per-layer scratch carries the bytes", .{staged_total >> 20});
++        }
++    }
++    var r13: ?DeviceBuffer = if (staged == null) try DeviceBuffer.alloc(d, b13) else null;
++    errdefer if (r13) |*b| b.free();
++    var rs13: ?DeviceBuffer = if (staged == null) try DeviceBuffer.alloc(d, bs13) else null;
++    errdefer if (rs13) |*b| b.free();
++    var r2: ?DeviceBuffer = if (staged == null) try DeviceBuffer.alloc(d, b2) else null;
++    errdefer if (r2) |*b| b.free();
++    var rs2: ?DeviceBuffer = if (staged == null) try DeviceBuffer.alloc(d, bs2) else null;
++    errdefer if (rs2) |*b| b.free();
++    var packer = try cuda.modelopt.Packer.load(d);
++    errdefer packer.unload();
++    var stream = try cuda.Stream.init(d, false);
++    errdefer stream.deinit();
++    g.* = .{
++        .packer = packer,
++        .stream = stream,
++        .staged = staged,
++        .file_dev = file_dev,
++        .raw13 = r13,
++        .raws13 = rs13,
++        .raw2 = r2,
++        .raws2 = rs2,
++        .b13 = b13,
++        .bs13 = bs13,
++        .b2 = b2,
++        .bs2 = bs2,
++        .packed_out = packed_buf,
++        .upl = undefined,
++    };
++    // The reader pool's shape: block size and depth come from TF_UP_CHUNK_MB / TF_UP_READERS
++    // (defaults 64 MiB and 12). One slot per job keeps the reads-only pump free of ring reuse.
++    const chunk_mb: usize = blk: {
++        const v = std.c.getenv("TF_UP_CHUNK_MB") orelse break :blk up_chunk >> 20;
++        break :blk std.fmt.parseInt(usize, std.mem.span(v), 10) catch up_chunk >> 20;
++    };
++    const readers: usize = blk: {
++        const v = std.c.getenv("TF_UP_READERS") orelse break :blk up_readers;
++        break :blk std.fmt.parseInt(usize, std.mem.span(v), 10) catch up_readers;
++    };
++    const chunk = @max(chunk_mb, 1) << 20;
++    // An MXFP8 layer is the biggest: count its jobs exactly (per-tensor ceiling sums beat the
++    // total's ceiling).
++    const jobs_mx = ceilDiv(b13, chunk) + ceilDiv(e * 2 * m * (h / 32), chunk) + ceilDiv(b2, chunk) + ceilDiv(e * h * (m / 32), chunk);
++    const slots = std.math.clamp(jobs_mx, 8, up_slots_cap);
++    g.upl = try Uploader.init(w.gpa, d, &g.stream, chunk, slots, readers);
++    errdefer g.upl.deinit();
++    // The raw pass: every file sequentially through the same batched uploader the per-layer
++    // path uses (read a segment of slots, one copy burst, next segment).
++    if (g.staged) |st| {
++        var sj: std.ArrayList(UpJob) = .empty;
++        defer sj.deinit(w.gpa);
++        for (ck.files.items, 0..) |*f, i| try fileJobs(&sj, w.gpa, f, st.ptr + g.file_dev[i], chunk);
++        const t0 = nowNs();
++        var at: usize = 0;
++        while (at < sj.items.len) {
++            const end = @min(at + g.upl.pinned.len, sj.items.len);
++            try g.upl.load(sj.items[at..end]);
++            at = end;
++        }
++        const wall = @max(nowNs() - t0, 1);
++        const secs = @as(f64, @floatFromInt(wall)) / 1e9;
++        std.log.info("TF_LOAD_TIME raw-staged-read: {d}ms ({d:.0} MiB/s), {d} MiB, files {d}", .{
++            wall / 1_000_000, @as(f64, @floatFromInt(staged_total)) / secs / (1 << 20), staged_total / (1 << 20), ck.files.items.len,
++        });
++    }
++    w.gpu = g;
++    std.log.info("TF_LOAD_TIME expert packing on the GPU: readers {d}, chunk {d} MiB, slots {d}, pinned {d} MiB, raw {d} MiB, packed {d} MiB", .{ readers, chunk >> 20, slots, ((chunk + up_slack) * slots) >> 20, (b13 + bs13 + b2 + bs2) >> 20, packed_bytes >> 20 });
++    return g;
++}
++
++/// The stored experts packed on the GPU: the pack kernels read the tensors in place from the
++/// device-level raw staging (or, without it, from the per-layer scratch the pinned pool fills).
++fn expertsGpu(w: *Weights, d: *const cuda.Driver, g: *GpuLoad, ck: *core.checkpoint.Checkpoint, i: u32, nv: bool, comptime pre: []const u8, L: anytype, w13: Tensor, s13: Tensor, w2: Tensor, s2: Tensor, up_words: usize, down_words: usize) !ex.Layer {
++    const c = &w.config.text;
++    const e: usize = c.experts;
++    const h: usize = c.hidden;
++    const m: usize = c.expert_inter;
++    // The stored shapes the pass relies on (NVFP4 nibbles or MXFP8 bytes); admit() checked the dtypes.
++    const ok = if (nv)
++        w13.bytes.len == e * 2 * m * (h / 2) and s13.bytes.len == e * 2 * m * (h / 16) and
++            w2.bytes.len == e * h * (m / 2) and s2.bytes.len == e * h * (m / 16)
++    else
++        w13.bytes.len == e * 2 * m * h and s13.bytes.len == e * 2 * m * (h / 32) and
++            w2.bytes.len == e * h * m and s2.bytes.len == e * h * (m / 32);
++    if (!ok) return error.UnexpectedTensor;
++    // The packed outputs carve out of the load pass's one allocation (a per-layer cuMemAlloc
++    // costs a fixed slice under WDDM that this load doesn't need to pay).
++    const up_at = std.mem.alignForward(usize, g.packed_used, 256);
++    const down_at = std.mem.alignForward(usize, up_at + e * up_words * 4, 256);
++    g.packed_used = std.mem.alignForward(usize, down_at + e * down_words * 4, 256);
++    const up: u64 = g.packed_out.ptr + up_at;
++    const down: u64 = g.packed_out.ptr + down_at;
++    w.bytes += e * (up_words * 4 + down_words * 4);
++    var nb: [4][96]u8 = undefined;
++    var r13: u64 = undefined;
++    var rs13: u64 = undefined;
++    var r2: u64 = undefined;
++    var rs2: u64 = undefined;
++    if (g.staged) |st| {
++        // The raw pass already holds every byte: the pack kernels read the tensors in place.
++        inline for (.{ "w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale" }, 0..) |suffix, k| {
++            const name = try std.fmt.bufPrint(&nb[k], pre ++ suffix, L);
++            const loc = try locate(ck, name);
++            const p = st.ptr + g.file_dev[fileIndex(ck, loc.f)] + loc.f.data + loc.e.begin;
++            switch (k) {
++                0 => r13 = p,
++                1 => rs13 = p,
++                2 => r2 = p,
++                else => rs2 = p,
+             }
+         }
+-        l.up_scale = try w.upload(d, std.mem.sliceAsBytes(f13));
+-        l.down_scale = try w.upload(d, std.mem.sliceAsBytes(f2));
++    } else {
++        // Fallback: read the four tensors through the pinned pool into the per-layer scratch.
++        var jobs: std.ArrayList(UpJob) = .empty;
++        defer jobs.deinit(w.gpa);
++        inline for (.{ "w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale" }, 0..) |suffix, k| {
++            const name = try std.fmt.bufPrint(&nb[k], pre ++ suffix, L);
++            const loc = try locate(ck, name);
++            const cap = switch (k) {
++                0 => g.b13,
++                1 => g.bs13,
++                2 => g.b2,
++                else => g.bs2,
++            };
++            if (loc.e.end - loc.e.begin > cap) return error.ScratchTooSmall;
++            const dst = switch (k) {
++                0 => g.raw13.?.ptr,
++                1 => g.raws13.?.ptr,
++                2 => g.raw2.?.ptr,
++                else => g.raws2.?.ptr,
++            };
++            try chunkJobs(&jobs, w.gpa, loc.f, loc.e, dst, g.upl.chunk);
++        }
++        try g.upl.load(jobs.items);
++        r13 = g.raw13.?.ptr;
++        rs13 = g.raws13.?.ptr;
++        r2 = g.raw2.?.ptr;
++        rs2 = g.raws2.?.ptr;
++    }
++    markf("layer-{d}-expert-file", .{i});
++    // The GPU packs in place: with ks spanning two stored rows the even rows pack as gate (part 0),
++    // the odd rows one row on as up (part 1), and w2 packs as itself (one part).
++    if (nv) {
++        try g.packer.fp4Experts(g.stream, r13, rs13, up, e, m, 2 * h, 0, h, 2, 0);
++        try g.packer.fp4Experts(g.stream, r13 + h / 2, rs13 + h / 16, up, e, m, 2 * h, 0, h, 2, 1);
++        try g.packer.fp4Experts(g.stream, r2, rs2, down, e, h, m, 0, m, 1, 0);
++    } else {
++        try g.packer.mxfp8Experts(g.stream, r13, rs13, up, e, m, 2 * h, 0, h, 2, 0);
++        try g.packer.mxfp8Experts(g.stream, r13 + h, rs13 + h / 32, up, e, m, 2 * h, 0, h, 2, 1);
++        try g.packer.mxfp8Experts(g.stream, r2, rs2, down, e, h, m, 0, m, 1, 0);
+     }
++    try g.stream.synchronize();
++    markf("layer-{d}-expert-pack", .{i});
++    var l: ex.Layer = .{ .format = if (nv) .nvfp4 else .mxfp8, .up = up, .down = down, .width = m, .dims = h, .experts = e, .caps = .{ c.gate_cap, c.up_cap } };
++    if (gpuPackCheck()) try gpuCheck(w, d, i, nv, w13, s13, w2, s2, up, down, up_words, down_words);
++    if (nv) try expertFactors(w, d, ck, pre, L, e, &l);
+     return l;
+ }
+ 
++/// TF_INKLING2_EXPERT_GPU_CHECK: pack the same layer on the CPU, download the GPU's bytes, compare.
++fn gpuCheck(w: *Weights, d: *const cuda.Driver, i: u32, nv: bool, w13: Tensor, s13: Tensor, w2: Tensor, s2: Tensor, up: u64, down: u64, up_words: usize, down_words: usize) !void {
++    const c = &w.config.text;
++    const e: usize = c.experts;
++    const cup = try w.gpa.alloc(u32, e * up_words);
++    defer w.gpa.free(cup);
++    const cdown = try w.gpa.alloc(u32, e * down_words);
++    defer w.gpa.free(cdown);
++    try expertsCpu(w, nv, w13, s13, w2, s2, cup, cdown);
++    const gu = try w.gpa.alloc(u32, e * up_words);
++    defer w.gpa.free(gu);
++    const gd = try w.gpa.alloc(u32, e * down_words);
++    defer w.gpa.free(gd);
++    const ub: DeviceBuffer = .{ .d = d, .ptr = up, .len = e * up_words * 4, .borrowed = true };
++    const db: DeviceBuffer = .{ .d = d, .ptr = down, .len = e * down_words * 4, .borrowed = true };
++    try ub.download(0, std.mem.sliceAsBytes(gu));
++    try db.download(0, std.mem.sliceAsBytes(gd));
++    var bu: usize = 0;
++    var bd: usize = 0;
++    for (gu, cup) |a, b| {
++        if (a != b) bu += 1;
++    }
++    for (gd, cdown) |a, b| {
++        if (a != b) bd += 1;
++    }
++    std.log.info("TF_LOAD_TIME gpu-check layer {d}: up {d}/{d}, down {d}/{d} words differ", .{ i, bu, gu.len, bd, gd.len });
++    if (bu + bd > 0) return error.GpuPackMismatch;
++}
++
++/// NVFP4's per-expert global factors: amax / denominator, each rounded to bf16 as the reference loads it.
++fn expertFactors(w: *Weights, d: *const cuda.Driver, ck: *core.checkpoint.Checkpoint, comptime pre: []const u8, L: anytype, e: usize, l: *ex.Layer) !void {
++    var f13 = try w.gpa.alloc(f32, 2 * e);
++    defer w.gpa.free(f13);
++    var f2 = try w.gpa.alloc(f32, e);
++    defer w.gpa.free(f2);
++    inline for (.{ "w13", "w2" }, 0..) |name, k| {
++        const amax = try get(ck, pre ++ name ++ "_weight_amax", L);
++        const den = std.mem.bytesToValue(f32, (try get(ck, pre ++ name ++ "_weight_outer_scale_denominator", L)).bytes[0..4]);
++        if (den != nvfp4_denominator) return error.Inkling2Nvfp4Denominator;
++        for (0..e) |x| {
++            const f = mx.nvfp4Factor(std.mem.bytesToValue(f32, amax.bytes[x * 4 ..][0..4]), den);
++            if (k == 0) {
++                f13[2 * x] = f; // one amax covers the gate and the up rows
++                f13[2 * x + 1] = f;
++            } else f2[x] = f;
++        }
++    }
++    l.up_scale = try w.upload(d, std.mem.sliceAsBytes(f13));
++    l.down_scale = try w.upload(d, std.mem.sliceAsBytes(f2));
++}
++
++
+ test "the fused rows: parts in order, sink padded to 64 rows, every view on a 64-row block edge" {
+     var c: config.Text = undefined;
+     c.local = .{ .q = 24, .kv = 8, .dim = 128 };
+diff --git a/zig/kernels/cuda/modelopt_pack.cu b/zig/kernels/cuda/modelopt_pack.cu
+index 000c834..d86128f 100644
+--- a/zig/kernels/cuda/modelopt_pack.cu
++++ b/zig/kernels/cuda/modelopt_pack.cu
+@@ -106,3 +106,33 @@ extern "C" __global__ void __launch_bounds__(144) tf_pack_fp4_experts(const uint
+     dst[w] = word;
+   }
+ }
++
++// MXFP8 experts as stored ([E][n][ks] e4m3 codes, [E][n][ks/32] E8M0 scales) into the blocks
++// Mxfp8Experts packs: [E][n/32][k/32][parts][264], each block 256 code words then its 32 scale
++// bytes; with ks spanning two stored rows the interleaved w13 packs gate and up as parts 0 and 1
++// the way tf_pack_fp4_experts does (host twin: Mxfp8Experts.packOne / packGateUp).
++extern "C" __global__ void __launch_bounds__(264) tf_pack_mxfp8_experts(const uint8_t* __restrict__ codes,
++                                                                        const uint8_t* __restrict__ scales,
++                                                                        uint32_t* __restrict__ out, int n, int ks,
++                                                                        int k0, int k, int parts, int m) {
++  const int g = blockIdx.x, cb = blockIdx.y, e = blockIdx.z, w = threadIdx.x, kg = k / 32;
++  uint32_t* dst = out + (((static_cast<long long>(e) * (n / 32) + cb) * kg + g) * parts + m) * 264;
++  const uint8_t* ce = codes + static_cast<long long>(e) * n * ks;
++  const uint8_t* se = scales + static_cast<long long>(e) * n * (ks / 32);
++  if (w < 256) {
++    const int gq = w / 32, t = (w / 8) % 4, h = (w / 4) % 2, j = w % 4;
++    const long long row = cb * 32 + j * 8 + gq;
++    const long long at = row * ks + k0 + g * 32 + h * 16 + t * 4;
++    dst[w] = static_cast<uint32_t>(ce[at]) | (static_cast<uint32_t>(ce[at + 1]) << 8) |
++             (static_cast<uint32_t>(ce[at + 2]) << 16) | (static_cast<uint32_t>(ce[at + 3]) << 24);
++  } else {
++    const int gq = w - 256;
++    uint32_t word = 0;
++#pragma unroll
++    for (int x = 0; x < 4; ++x) {
++      const long long row = cb * 32 + x * 8 + gq;
++      word |= static_cast<uint32_t>(se[row * (ks / 32) + k0 / 32 + g]) << (8 * x);
++    }
++    dst[w] = word;
++  }
++}
+diff --git a/zig/src/cuda/modelopt.zig b/zig/src/cuda/modelopt.zig
+index 4338ef4..b34ca58 100644
+--- a/zig/src/cuda/modelopt.zig
++++ b/zig/src/cuda/modelopt.zig
+@@ -24,6 +24,7 @@ pub const Packer = struct {
+     fp4_words: Function,
+     fp4_scales: Function,
+     fp4_experts: Function,
++    mxfp8_experts: Function,
+ 
+     pub fn load(d: *const Driver) !Packer {
+         if (!kernels.available) return error.BuiltWithoutKernels;
+@@ -36,6 +37,7 @@ pub const Packer = struct {
+             .fp4_words = try mod.function("tf_pack_fp4_words"),
+             .fp4_scales = try mod.function("tf_pack_fp4_scales"),
+             .fp4_experts = try mod.function("tf_pack_fp4_experts"),
++            .mxfp8_experts = try mod.function("tf_pack_mxfp8_experts"),
+         };
+     }
+ 
+@@ -79,6 +81,18 @@ pub const Packer = struct {
+         for ([_]usize{ n, ks, k0, k, parts, m }) |v| a.add(@as(i32, @intCast(v)));
+         try launch_.launch(p.fp4_experts, .{ .grid = .{ .x = @intCast(k / 32), .y = @intCast(n / 32), .z = @intCast(count) }, .block = .{ .x = 144 } }, s, &a);
+     }
++
++    /// MXFP8 experts: `count` experts' e4m3 codes [E][n][ks] and E8M0 scales [E][n][ks/32], inputs
++    /// k0.., as part m of `parts` (Mxfp8Experts.packOne / packGateUp's blocks of 264 words).
++    pub fn mxfp8Experts(p: *const Packer, s: Stream, codes: u64, scales: u64, out: u64, count: usize, n: usize, ks: usize, k0: usize, k: usize, parts: usize, m: usize) !void {
++        if (n % 32 != 0 or k % 32 != 0 or k0 % 32 != 0 or k0 + k > ks) return error.UnexpectedTensor;
++        var a: launch_.Args = .{};
++        a.add(codes);
++        a.add(scales);
++        a.add(out);
++        for ([_]usize{ n, ks, k0, k, parts, m }) |v| a.add(@as(i32, @intCast(v)));
++        try launch_.launch(p.mxfp8_experts, .{ .grid = .{ .x = @intCast(k / 32), .y = @intCast(n / 32), .z = @intCast(count) }, .block = .{ .x = 264 } }, s, &a);
++    }
+ };
+ 
+ /// The lane matmul's view of a packed per-tensor FP8 projection.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Serve Inkling-2-Mini (default; RERISKED=1 serves the local Inkling-2-Mini-Derisked folder) with TensorFold's Zig engine on one DGX Spark: runs
+# Serve Inkling-2-Mini with TensorFold's Zig engine on one RTX Spark (Linux): runs
 # scripts/prepare.sh when the image or the checkpoint check is not current, launches tensorfold-native serve on port
 # 8888 with the DFlash2 draft model (incoai/Inkling-2-Mini-DFlash2; DRAFTER=dspark: the checkpoint's own DSpark head),
 # waits until the OpenAI API answers, then runs a smoke test.
@@ -251,16 +251,6 @@ if smoke=$(curl -s --max-time 180 "$URL/v1/chat/completions" -H 'Content-Type: a
   log "OK: $smoke"
 else
   fail "the smoke test request failed; the server is still running"
-fi
-if [[ "$RERISKED" == 1 ]]; then
-  # the Derisked kit's readiness: a real completion with text in both the reasoning and the content fields
-  body="{\"model\": \"$SERVED\", \"max_tokens\": 2048, \"temperature\": 0, \"messages\": [{\"role\": \"user\", \"content\": \"What is 17 + 25? Answer in one sentence.\"}]}"
-  if ready=$(curl -s --max-time 600 "$URL/v1/chat/completions" -H 'Content-Type: application/json' -d "$body" |
-             python3 -c 'import json,sys; m = json.load(sys.stdin)["choices"][0]["message"]; r = (m.get("reasoning") or "").strip(); c = (m.get("content") or "").strip(); assert r and c; print(len(r), "reasoning chars,", repr(c[:60]))' 2>/dev/null); then
-    log "Derisked readiness OK (reasoning and content): $ready"
-  else
-    fail "Derisked readiness: no reply with both reasoning and content (deployment-kit/SERVE.md); the server is still running"
-  fi
 fi
 IP=$(hostname -I 2>/dev/null | awk '{print $1}')
 [[ "$HOST" == 0.0.0.0 || "$HOST" == "::" ]] || IP="$HOST"
