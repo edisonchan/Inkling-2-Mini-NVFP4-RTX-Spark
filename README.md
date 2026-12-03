@@ -191,7 +191,7 @@ repository extends; the Windows-side patches, scripts and docs here are released
 under the same terms. The pinned TensorFold engine build carries its own license
 files ([NOTICE](NOTICE)). Third-party binary dependencies (libjpeg-turbo,
 libwebp, xgrammar) keep their own licences, reproduced in
-[licenses/THIRD_PARTY_LICENSES.md](licenses/THIRD_PARTY_LICENSES.md).
+[licenses/THIRD_PARTY_LICENSES.txt](licenses/THIRD_PARTY_LICENSES.txt).
 Model weights are not redistributed and not licensed
 here: `thinkingmachines/Inkling-2-Mini` is subject to Thinking Machines'
 [model terms and Model Acceptable Use Policy](https://thinkingmachines.ai/model-acceptable-use-policy/),
