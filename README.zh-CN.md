@@ -8,9 +8,11 @@
 
 在单台 **NVIDIA RTX Spark** 机器（GB10，`sm_121`，128 GB 统一内存）的
 **Windows 11 ARM64** 上直接跑 Thinking Machines 的 **Inkling 2 Mini**（26.4B MoE，
-激活 3.4B）——不用 Docker，不用 WSL，不用 Linux 容器。TensorFold 引擎在本机原生
-编译（`aarch64-windows`），对外提供 OpenAI 兼容 API，双击菜单即可托管。面向不想
-为了用这台机器而先装 Linux 的 RTX Spark 用户。
+激活 3.4B）——不用 Docker，不用 WSL，不用 Linux 容器。[最新
+release](https://github.com/edisonchan/Inkling-2-Mini-NVFP4-RTX-Spark/releases)
+提供**预构建**引擎：下载、解压、双击菜单即可，目标机不需要 Zig、nvcc 或 MSVC；
+也可从源码在本机原生编译（`aarch64-windows`）。两条路都对外提供 OpenAI 兼容
+API。面向不想为了用这台机器而先装 Linux 的 RTX Spark 用户。
 
 本仓库是 [MiaAI-Lab](https://github.com/MiaAI-Lab)
 [`Inkling-2-Mini-DGX-Spark-TensorFold`](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold)
@@ -22,7 +24,11 @@ Linux 配方的 Windows 11 ARM64 迁移版，以
 ## 快速体验
 
 RTX Spark 机器 + Windows 11 ARM64——实测机型为**华硕 ProArt GR1X**——PowerShell
-5.1 或 7（系统自带即可）。克隆后：
+5.1 或 7（系统自带即可）。
+
+**预构建（推荐）。** 从[最新 release](https://github.com/edisonchan/Inkling-2-Mini-NVFP4-RTX-Spark/releases)
+下载 zip，解压到**Program Files 以外**的任意位置（引擎会在自己旁边写 `logs\` 和
+`.state\`）。引擎 exe、CUDA 内核与 JPEG/WebP 解码器都在包里，无需编译。然后：
 
 ```
 menu.bat          # 双击启动；也可在终端里跑 menu.ps1 / menu.bat <参数>
@@ -30,12 +36,17 @@ menu.bat          # 双击启动；也可在终端里跑 menu.ps1 / menu.bat <�
 
 首次部署按菜单顺序：
 
+- **12** —— 下载模型（约 18 GiB 权重 + 约 1 GiB DFlash2，自动检测本地已有文件并
+  断点续传；探测 huggingface.co / hf-mirror.com / modelscope.cn 选最快可达源）
+- **1** —— 启动
+
+**从源码构建。** 克隆本仓库，在前面加工具链步骤：
+
 - **6** —— 检查工具链（Zig 0.17、nvcc、MSVC ARM64、git、curl、python）
 - **7** —— 下载各安装包；手动装完后回 6 复查
 - **8** —— 构建引擎（打补丁 + zig build，几分钟）
-- **12** —— 下载模型（约 18 GiB 权重 + 约 1 GiB DFlash2，自动检测本地已有文件
-  并断点续传）
-- **1** —— 启动
+- **10/11** —— 用 zig cc 从源码编译 JPEG/WebP 解码 DLL（release 包已内置）
+- **12** —— 模型，**1** —— 启动
 
 然后验证：
 
@@ -46,9 +57,9 @@ curl.exe http://127.0.0.1:8888/health
 curl.exe -s http://127.0.0.1:8888/v1/chat/completions -H "Content-Type: application/json" -d '{\"model\":\"Inkling-2-Mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say OK\"}],\"max_tokens\":8}'
 ```
 
-机器相关路径写在 `.env`（`MODEL_DIR`、`DRAFTER_DIR`、`ZIG`），其余都有默认值。
-JPEG/WebP 输入需要两个解码 DLL：菜单 **10** 下载源码、**11** 用 zig cc 编译（上游
-不提供 Windows ARM64 二进制）。PNG 无需任何依赖。
+机器相关路径写在 `.env`（`MODEL_DIR`、`DRAFTER_DIR`；`ZIG` 只在源码构建时用得到），
+其余都有默认值，release 包里的 `.env.example` 就是模板。PNG 输入无需任何解码依赖；
+JPEG/WebP 需要（release 包已内置，源码构建走菜单 **10/11**）。
 
 ## 操作
 

@@ -8,10 +8,12 @@ by **edisonchan** · [repository](https://github.com/edisonchan/Inkling-2-Mini-N
 
 Run Thinking Machines' **Inkling 2 Mini** (26.4B MoE, 3.4B active) on a single
 **NVIDIA RTX Spark** machine (GB10, `sm_121`, 128 GB unified memory) running
-**Windows 11 ARM64** -- no Docker, no WSL, no Linux container. TensorFold's engine
-compiles natively (`aarch64-windows`) and serves an OpenAI-compatible API from a
-menu you can double-click. For RTX Spark owners who don't want to run Linux to
-use their box.
+**Windows 11 ARM64** -- no Docker, no WSL, no Linux container. The [latest
+release](https://github.com/edisonchan/Inkling-2-Mini-NVFP4-RTX-Spark/releases)
+ships a **prebuilt** engine: download, unzip, double-click the menu -- no Zig,
+nvcc or MSVC needed on your box. Or build it natively (`aarch64-windows`) from
+source. Either way it serves an OpenAI-compatible API. For RTX Spark owners who
+don't want to run Linux to use their box.
 
 This repository is the Windows 11 ARM64 migration of the TensorFold recipe by
 [MiaAI-Lab](https://github.com/MiaAI-Lab)
@@ -24,7 +26,13 @@ repository; every upstream is credited below and in [CREDITS.md](CREDITS.md).
 ## Quick start
 
 An NVIDIA RTX Spark machine on Windows 11 ARM64 -- verified on an **ASUS ProArt
-GR1X** -- PowerShell 5.1 or 7 (stock is enough). Clone, then:
+GR1X** -- PowerShell 5.1 or 7 (stock is enough).
+
+**Prebuilt (recommended).** Grab the zip from the [latest
+release](https://github.com/edisonchan/Inkling-2-Mini-NVFP4-RTX-Spark/releases)
+and unzip it anywhere **outside** Program Files (the engine writes `logs\` and
+`.state\` next to itself). The engine exe, its CUDA kernels and the JPEG/WebP
+decoders are in the box -- nothing to compile. Then:
 
 ```
 menu.bat          # double-click. or run menu.ps1 / menu.bat <args> from a console
@@ -32,12 +40,19 @@ menu.bat          # double-click. or run menu.ps1 / menu.bat <args> from a conso
 
 First run, in menu order:
 
+- **12** -- download the models (~18 GiB checkpoint + ~1 GiB DFlash2; detects what
+  is on disk and resumes; probes huggingface.co / hf-mirror.com / modelscope.cn
+  and picks the fastest reachable)
+- **1** -- start
+
+**From source.** Clone this repo and add the toolchain steps first:
+
 - **6** -- check the toolchain (Zig 0.17, nvcc, MSVC ARM64, git, curl, python)
 - **7** -- download the installers; run them, then re-check with 6
 - **8** -- build the engine (patches + zig build, a few minutes)
-- **12** -- download the models (~18 GiB checkpoint + ~1 GiB DFlash2; detects what
-  is on disk and resumes)
-- **1** -- start
+- **10/11** -- build the JPEG/WebP decoder DLLs from source with zig cc (the
+  release zip already includes them)
+- **12** -- models, **1** -- start
 
 Then verify:
 
@@ -48,10 +63,10 @@ curl.exe http://127.0.0.1:8888/health
 curl.exe -s http://127.0.0.1:8888/v1/chat/completions -H "Content-Type: application/json" -d '{\"model\":\"Inkling-2-Mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say OK\"}],\"max_tokens\":8}'
 ```
 
-Per-machine paths go in `.env` (`MODEL_DIR`, `DRAFTER_DIR`, `ZIG`); everything else
-has defaults. JPEG/WebP input needs the two decoder DLLs: menu **10** then **11**
-(source tarballs, compiled with zig cc -- upstream ships no Windows ARM64 binaries).
-PNG needs nothing.
+Per-machine paths go in `.env` (`MODEL_DIR`, `DRAFTER_DIR`; `ZIG` only matters for
+the source build); everything else has defaults. The `.env.example` in the release
+zip is the template. PNG input needs no decoder; JPEG/WebP do (bundled in the
+release, built by menu **10/11** from source).
 
 ## Operations
 
