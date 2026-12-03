@@ -104,8 +104,7 @@ scripts.
 Every number below was measured on an **ASUS ProArt GR1X** (NVIDIA RTX Spark,
 GB10, `sm_121`, Windows 11 ARM64) with this repo's build (patches
 `0001`-`0051`) and the upstream checkpoint
-(`thinkingmachines/Inkling-2-Mini`, revision `7a67ae23`), measured 2026-12-02 -- the
-prose decode row was re-measured 2026-12-03. Means are
+(`thinkingmachines/Inkling-2-Mini`, revision `7a67ae23`), measured 2026-12-02/03. Means are
 arithmetic; ranges are min→max. Not controlled benchmarks.
 
 **Model load -- 14.5 s to serving**: staged O_DIRECT read of the 18.6 GiB

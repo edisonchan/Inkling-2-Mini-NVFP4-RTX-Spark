@@ -94,7 +94,7 @@ menu.bat -Action status                    # pid、health、端口
 ## 性能
 
 以下所有数字都测自一台**华硕 ProArt GR1X**（NVIDIA RTX Spark，GB10，`sm_121`，Windows 11 ARM64），使用本仓库构建（补丁 `0001`-`0051`）与上游权重
-（`thinkingmachines/Inkling-2-Mini`，修订号 `7a67ae23`），2026-12-02——prose 行已于 2026-12-03 重测。集中趋势
+（`thinkingmachines/Inkling-2-Mini`，修订号 `7a67ae23`），2026-12-02/03。集中趋势
 一律为算术均值，区间为 min→max。非受控基准。
 
 **模型加载——14.5 秒进入服务**：18.6 GiB 权重经 O_DIRECT 分阶段读入，约
