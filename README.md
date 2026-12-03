@@ -189,7 +189,10 @@ Full attribution: [CREDITS.md](CREDITS.md).
 **Apache-2.0** ([LICENSE](LICENSE)) -- the licence of the MiaAI-Lab recipe this
 repository extends; the Windows-side patches, scripts and docs here are released
 under the same terms. The pinned TensorFold engine build carries its own license
-files ([NOTICE](NOTICE)). Model weights are not redistributed and not licensed
+files ([NOTICE](NOTICE)). Third-party binary dependencies (libjpeg-turbo,
+libwebp, xgrammar) keep their own licences, reproduced in
+[licenses/THIRD_PARTY_LICENSES.md](licenses/THIRD_PARTY_LICENSES.md).
+Model weights are not redistributed and not licensed
 here: `thinkingmachines/Inkling-2-Mini` is subject to Thinking Machines'
 [model terms and Model Acceptable Use Policy](https://thinkingmachines.ai/model-acceptable-use-policy/),
 and `incoai/Inkling-2-Mini-DFlash2` is Apache-2.0. Check those before serving

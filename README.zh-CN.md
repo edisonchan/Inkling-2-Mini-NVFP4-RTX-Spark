@@ -171,7 +171,9 @@ menu.bat -Action status                    # pid、health、端口
 
 **Apache-2.0**（[LICENSE](LICENSE)）——本仓库所延伸的 MiaAI-Lab 配方的许可证；
 本仓库 Windows 侧的补丁、脚本与文档同样按 Apache-2.0 发布。钉住的 TensorFold
-引擎构建随附其自己的许可文件（[NOTICE](NOTICE)）。模型权重不随本仓库分发、也不
+引擎构建随附其自己的许可文件（[NOTICE](NOTICE)）。随包分发的第三方二进制依赖
+（libjpeg-turbo、libwebp、xgrammar）保留各自许可，文本见
+[licenses/THIRD_PARTY_LICENSES.md](licenses/THIRD_PARTY_LICENSES.md)。模型权重不随本仓库分发、也不
 在本仓库许可范围内：`thinkingmachines/Inkling-2-Mini` 受 Thinking Machines
 [模型条款与可接受使用政策](https://thinkingmachines.ai/model-acceptable-use-policy/)约束，
 `incoai/Inkling-2-Mini-DFlash2` 为 Apache-2.0。对外提供服务前请先核对这些条款。
