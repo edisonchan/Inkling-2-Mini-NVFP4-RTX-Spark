@@ -104,7 +104,8 @@ scripts.
 Every number below was measured on an **ASUS ProArt GR1X** (NVIDIA RTX Spark,
 GB10, `sm_121`, Windows 11 ARM64) with this repo's build (patches
 `0001`-`0051`) and the upstream checkpoint
-(`thinkingmachines/Inkling-2-Mini`, revision `7a67ae23`), 2026-12-02. Means are
+(`thinkingmachines/Inkling-2-Mini`, revision `7a67ae23`), measured 2026-12-02 -- the
+prose decode row was re-measured 2026-12-03. Means are
 arithmetic; ranges are min→max. Not controlled benchmarks.
 
 **Model load -- 14.5 s to serving**: staged O_DIRECT read of the 18.6 GiB
@@ -128,7 +129,7 @@ checkpoint at ~3.9 GiB/s, expert packing on the GPU (981 ms), 24 attention layer
 
 | Scenario | ×1 | ×2 | ×3 | ×4 |
 |---|---|---|---|---|
-| Prose · temp 0.7 · thinking on | 74.5 | 119.4 | 142.0 | 163.8 |
+| Prose · temp 0.7 · thinking on | 79.4 | 110.9 | 140.9 | 166.7 |
 | Code · temp 0 · thinking off | 123.9 | 161.9 | 163.3 | 173.9 |
 
 ## Credits
