@@ -48,14 +48,24 @@ First run, in menu order:
   and picks the fastest reachable)
 - **1** -- start
 
+The checkpoint carries the vision tower, so **12** is the only download needed for
+images. The JPEG/WebP decoders are already deployed in the zip at
+`dist\native\lib\turbojpeg.dll` and `dist\native\lib\webpdecoder.dll`, so **10/11
+are not part of the prebuilt first run**.
+
 **From source.** Clone this repo and add the toolchain steps first:
 
 - **6** -- check the toolchain (Zig 0.17, nvcc, MSVC ARM64, git, curl, python)
 - **7** -- download the installers; run them, then re-check with 6
 - **8** -- build the engine (patches + zig build, a few minutes)
-- **10/11** -- build the JPEG/WebP decoder DLLs from source with zig cc (the
-  release zip already includes them)
+- **10** -- `Download (Vision)`: fetch the libjpeg-turbo 3.1.4.1 and libwebp 1.6.0
+  source tarballs, then **11** -- `Build (Vision)`: `zig cc` builds and deploys
+  `turbojpeg.dll` and `webpdecoder.dll` into `dist\native\lib\`
 - **12** -- models, **1** -- start
+
+The two tracks are independent: **6/7/8** are the TensorFold toolchain and
+engine; **10/11** are only the vision decoders. **10** downloads source into
+`.build\codecs\`; **11** compiles and deploys the DLLs, it does not download.
 
 Then verify:
 
@@ -73,8 +83,17 @@ template; copy it to `.env` and set `MODEL_DIR`, `DRAFTER_DIR`, and `ZIG` (sourc
 builds only). Leave the two model paths unset to accept the sibling-directory
 default. Pick any drive or folder you like -- if a configured drive is missing,
 the scripts name the setting to change instead of failing as a missing download.
-PNG input needs no decoder; JPEG/WebP do (bundled in the release, built by menu
-**10/11** from source).
+PNG input needs no decoder; JPEG/WebP load the two DLLs above on first use.
+
+### Vision dependency sources
+
+| Item | Download (menu **10**) | Build + deploy (menu **11**) |
+|---|---|---|
+| libjpeg-turbo 3.1.4.1 | `https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.4.1/libjpeg-turbo-3.1.4.1.tar.gz` | `dist\native\lib\turbojpeg.dll` |
+| libwebp 1.6.0 | `https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.6.0.tar.gz` | `dist\native\lib\webpdecoder.dll` |
+
+Both tarballs land in `.build\codecs\`. Scripts also accept `VISION_TURBOJPEG_URL`
+and `VISION_WEBP_URL` in `.env` for mirrors. The prebuilt zip needs none of this.
 
 ## Operations
 

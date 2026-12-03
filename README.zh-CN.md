@@ -42,13 +42,22 @@ menu.bat          # 双击启动；也可在终端里跑 menu.ps1 / menu.bat <�
   断点续传；探测 huggingface.co / hf-mirror.com / modelscope.cn 选最快可达源）
 - **1** —— 启动
 
+权重里已经带上 vision tower，所以图片输入只需要 **12** 这一步下载。JPEG/WebP
+解码器已随包部署在 `dist\native\lib\turbojpeg.dll` 和
+`dist\native\lib\webpdecoder.dll`，**预构建的首次运行不需要 10/11**。
+
 **从源码构建。** 克隆本仓库，在前面加工具链步骤：
 
 - **6** —— 检查工具链（Zig 0.17、nvcc、MSVC ARM64、git、curl、python）
 - **7** —— 下载各安装包；手动装完后回 6 复查
 - **8** —— 构建引擎（打补丁 + zig build，几分钟）
-- **10/11** —— 用 zig cc 从源码编译 JPEG/WebP 解码 DLL（release 包已内置）
+- **10** —— `Download (Vision)`：下载 libjpeg-turbo 3.1.4.1 与 libwebp 1.6.0
+  源码包；**11** —— `Build (Vision)`：用 zig cc 编译并部署
+  `turbojpeg.dll`、`webpdecoder.dll` 到 `dist\native\lib\`
 - **12** —— 模型，**1** —— 启动
+
+两条轨道完全分开：**6/7/8** 是 TensorFold 工具链与引擎，**10/11** 只管 vision
+解码器。**10** 只把源码下载到 `.build\codecs\`；**11** 只编译并部署 DLL，不下载。
 
 然后验证：
 
@@ -64,7 +73,17 @@ curl.exe -s http://127.0.0.1:8888/v1/chat/completions -H "Content-Type: applicat
 包里的 `.env.example` 是模板，复制成 `.env` 后可设置 `MODEL_DIR`、`DRAFTER_DIR` 与
 `ZIG`（仅源码构建需要）；两个模型路径留空即采用同级目录默认值。可自行选择任意分区
 和文件夹；若配置的盘符不存在，脚本会点名要改的设置项，而不是报成下载失败。PNG
-输入无需任何解码依赖；JPEG/WebP 需要（release 包已内置，源码构建走菜单 **10/11**）。
+输入无需任何解码依赖；JPEG/WebP 在首次请求时加载上面两个 DLL。
+
+### Vision 依赖来源
+
+| 依赖 | 下载（菜单 **10**） | 构建并部署（菜单 **11**） |
+|---|---|---|
+| libjpeg-turbo 3.1.4.1 | `https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.4.1/libjpeg-turbo-3.1.4.1.tar.gz` | `dist\native\lib\turbojpeg.dll` |
+| libwebp 1.6.0 | `https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.6.0.tar.gz` | `dist\native\lib\webpdecoder.dll` |
+
+两个源码包都放在 `.build\codecs\`。要在 `.env` 里换镜像，可设置
+`VISION_TURBOJPEG_URL` 和 `VISION_WEBP_URL`。预构建包不需要这一步。
 
 ## 操作
 
